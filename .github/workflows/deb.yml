@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The Debian package for arm64, built by debian/build.sh on every push to
 # the opacam branch and on request (Actions, "Run workflow"). A build of the
-# opacam branch is published to the APT registry codeberg.org/moblix (suite
+# opacam branch is published to the APT registry codeberg.org/tuxling (suite
 # testing) by the reusable workflow of masterxq/pocket-debs, which also
 # removes the previous version there; builds of other branches only leave
 # the artifact. Needs the secret CODEBERG_TOKEN.
