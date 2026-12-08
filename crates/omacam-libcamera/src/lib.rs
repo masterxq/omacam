@@ -619,7 +619,12 @@ impl Worker {
             plans.push(Plan::Raw);
         }
         plans.push(Plan::Single);
-        let main_role = if req.video {
+        // The role says what the frames are for: a pipeline may process a
+        // still stream's frames as photos (e.g. a multi-frame merge for
+        // each), and a viewfinder's or video's as a continuous stream.
+        let main_role = if req.purpose == Purpose::Still {
+            StreamRole::StillCapture
+        } else if req.video {
             StreamRole::VideoRecording
         } else {
             StreamRole::ViewFinder
