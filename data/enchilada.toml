@@ -1,0 +1,66 @@
+# Lens table for the OnePlus 6 (enchilada, Qualcomm SDM845) running
+# mainline Linux, in the same format as data/cheetah.toml, which explains
+# every field. Chosen when the device tree says oneplus,enchilada.
+#
+# Three cameras: at the back the Sony IMX519 (main camera) and the Sony
+# IMX376K beside it, both with a voice coil focus motor (LC898217XC), and at
+# the front the Sony IMX371 with a fixed focus. All three run through
+# libcamera's simple pipeline and its software ISP (GPU debayer).
+#
+# preview/still: the sensor modes the kernel drivers offer. IMX519:
+#   2328x1748 (2x2 binned) and 4656x3496, both the whole field of view.
+#   IMX376K: 2592x1940 (2x2 binned) alone. IMX371: 2304x1728 (2x2 binned)
+#   alone; its full resolution readout is a Quad Bayer pattern the kernel
+#   doesn't offer. The previews are half of the binned modes, which the GPU
+#   debayer scales down (its output buffers need libcamera's padding to a
+#   multiple of 4 rows); the photos come from the still size. libcamera may
+#   adjust the sizes (the software ISP leaves a few columns at the edge);
+#   the app uses what it gets.
+# zoom: the IMX376K's field of view relative to the IMX519's: 1.07, a
+#   little narrower, so it is the tele lens of the ladder. Measured on raw
+#   frames of both binned modes of the same scene (a few centimetres
+#   away), the IMX519's frame scaled into the IMX376K's until their edges
+#   match best; the sensor
+#   widths (5.68 mm against 5.18 mm) give 1.10 for equal focal lengths.
+# autofocus: true for both back cameras: the software ISP's contrast
+#   autofocus drives their motors (the tuning files of libcamera hold the
+#   Af entries).
+# rotation: left out, libcamera's Rotation property comes from the device
+#   tree.
+# flash: left out, the app looks for an LED whose name says flash or
+#   torch.
+
+device = "enchilada"
+max_zoom = 8.0
+
+[[lens]]
+role = "main"
+name = "Main"
+id = "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a" # Sony IMX519
+zoom = 1.0
+preview = [1164, 874]
+still = [4656, 3496]
+coverage = [1.0, 1.0]
+autofocus = true
+
+[[lens]]
+role = "tele"
+name = "Tele"
+id = "/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10" # Sony IMX376K
+zoom = 1.07
+preview = [1296, 970]
+still = [2592, 1940]
+coverage = [1.0, 1.0]
+autofocus = true
+
+[[lens]]
+role = "front"
+name = "Front"
+id = "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@10" # Sony IMX371
+zoom = 1.0
+max_zoom = 4.0
+preview = [1152, 864]
+still = [2304, 1728]
+coverage = [1.0, 1.0]
+autofocus = false
+mirror = true
