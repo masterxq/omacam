@@ -891,6 +891,16 @@ impl Worker {
             awb_modes,
         );
         cam.start(Some(&start_controls)).map_err(at("start"))?;
+        // Pipeline handlers may leave the start controls aside (the simple
+        // pipeline does): the first request carries them as well.
+        if let Some(first) = requests.first_mut() {
+            set_controls(
+                first.controls_mut(),
+                controls,
+                self.opts.exposure_hints,
+                awb_modes,
+            );
+        }
 
         let sensor_model = cam
             .properties()
@@ -1368,6 +1378,12 @@ fn set_window(list: &mut ControlList, w: &Rect) {
 /// Put `c` on a control list. A control the camera doesn't have fails to
 /// set; that's fine.
 fn set_controls(list: &mut ControlList, c: &Controls, exposure_hints: bool, awb_modes: bool) {
+    if let Some(p) = c.lens_position {
+        // The lens where the preview focused: a still stream started
+        // after it holds it instead of searching again.
+        let _ = list.set(controls::AfMode::Manual);
+        let _ = list.set(controls::LensPosition(p));
+    }
     if c.af_continuous {
         let _ = list.set(controls::AfMode::Continuous);
     }

@@ -232,6 +232,8 @@ pub const CHEETAH: &str = include_str!("../../../data/cheetah.toml");
 pub const TEGU: &str = include_str!("../../../data/tegu.toml");
 /// The built-in table for the Moto G60s.
 pub const LISBON: &str = include_str!("../../../data/lisbon.toml");
+/// The built-in table for the OnePlus 6.
+pub const ENCHILADA: &str = include_str!("../../../data/enchilada.toml");
 
 /// Highest zoom when the table doesn't say.
 pub const DEFAULT_MAX_ZOOM: f64 = 8.0;
@@ -345,6 +347,10 @@ impl TableSpec {
         TableSpec::parse(LISBON).expect("built-in lens table parses")
     }
 
+    pub fn enchilada() -> TableSpec {
+        TableSpec::parse(ENCHILADA).expect("built-in lens table parses")
+    }
+
     /// The built-in table for the device whose device-tree `compatible`
     /// strings are given (the Pixel 7 Pro's when none matches).
     pub fn builtin(compatible: &[&str]) -> TableSpec {
@@ -352,6 +358,8 @@ impl TableSpec {
             TableSpec::tegu()
         } else if compatible.contains(&"motorola,lisbon") {
             TableSpec::lisbon()
+        } else if compatible.contains(&"oneplus,enchilada") {
+            TableSpec::enchilada()
         } else {
             TableSpec::cheetah()
         }
@@ -641,6 +649,48 @@ mod tests {
         assert_eq!(t.max_zoom(Facing::Back), 10.0);
         // Its camera merges a series of frames for each photo itself.
         assert!(!t.bursts());
+    }
+
+    #[test]
+    fn enchilada_table_matches_its_three_cameras() {
+        let cam = |id: &str, location, rotation| CameraInfo {
+            id: id.into(),
+            location,
+            rotation,
+            model: "sensor".into(),
+            autofocus: true,
+            ..CameraInfo::default()
+        };
+        // In the order libcamera lists them on the phone: the second back
+        // camera may come first.
+        let cams = vec![
+            cam(
+                "/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10",
+                Location::Back,
+                270,
+            ),
+            cam(
+                "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a",
+                Location::Back,
+                270,
+            ),
+            cam(
+                "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@10",
+                Location::Front,
+                90,
+            ),
+        ];
+        let t = TableSpec::builtin(&["oneplus,enchilada", "qcom,sdm845"]).resolve(&cams);
+        assert_eq!(t.lenses().len(), 3);
+        let main = t.get(t.by_role(Role::Main).expect("main"));
+        assert_eq!(main.id, "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a");
+        assert!(main.autofocus);
+        let back = t.ladder(Facing::Back);
+        assert_eq!(back.len(), 2, "both back cameras are on the ladder");
+        assert!(back.iter().all(|&i| t.get(i).autofocus));
+        let front = t.get(t.by_role(Role::Front).expect("front"));
+        assert!(front.mirror && !front.autofocus);
+        assert_eq!(front.still, Some(Size::new(2304, 1728)));
     }
 
     #[test]
