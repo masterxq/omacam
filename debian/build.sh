@@ -88,7 +88,7 @@ cd "$OUT"
 deb=omacam_${V}_$ARCH.deb
 [ -f "$deb" ] || fail "no $deb"
 dpkg-deb -x "$deb" "$W/deb"
-grep -a -q 'libcamera\.so\.0\.7' "$W/deb/usr/bin/omacam" || fail "$deb: omacam without the libcamera backend"
+grep -a -q 'libcamera\.so\.0\.8' "$W/deb/usr/bin/omacam" || fail "$deb: omacam without the libcamera backend"
 sha256sum -- omacam_"$V"* > SHA256SUMS."$V"
 cp SHA256SUMS."$V" SHA256SUMS
 echo "version=$V" > VERSION
