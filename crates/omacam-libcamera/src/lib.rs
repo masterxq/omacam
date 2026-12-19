@@ -371,8 +371,8 @@ impl Worker {
             .map(|cam| {
                 let props = cam.properties();
                 let location = match props.get::<properties::Location>() {
-                    Ok(properties::Location::CameraFront) => Location::Front,
-                    Ok(properties::Location::CameraBack) => Location::Back,
+                    Ok(properties::Location::Front) => Location::Front,
+                    Ok(properties::Location::Back) => Location::Back,
                     _ => Location::External,
                 };
                 let rotation = props
@@ -1311,24 +1311,24 @@ fn set_settings(list: &mut ControlList, s: &ExposureSettings, awb_modes: bool) {
         let _ = list.set(controls::AeEnable(s.shutter.is_auto() && s.gain.is_auto()));
     }
     let _ = list.set(if s.spot {
-        controls::AeMeteringMode::MeteringSpot
+        controls::AeMeteringMode::Spot
     } else {
-        controls::AeMeteringMode::MeteringMatrix
+        controls::AeMeteringMode::Matrix
     });
     match s.white_balance {
         Setting::Auto => {
             let _ = list.set(controls::AwbEnable(true));
             if awb_modes {
-                let _ = list.set(controls::AwbMode::AwbAuto);
+                let _ = list.set(controls::AwbMode::Auto);
             }
         }
         Setting::Manual(Awb::Preset(p)) => {
             let _ = list.set(controls::AwbEnable(true));
             let _ = list.set(match p {
-                AwbPreset::Daylight => controls::AwbMode::AwbDaylight,
-                AwbPreset::Cloudy => controls::AwbMode::AwbCloudy,
-                AwbPreset::Incandescent => controls::AwbMode::AwbIncandescent,
-                AwbPreset::Fluorescent => controls::AwbMode::AwbFluorescent,
+                AwbPreset::Daylight => controls::AwbMode::Daylight,
+                AwbPreset::Cloudy => controls::AwbMode::Cloudy,
+                AwbPreset::Incandescent => controls::AwbMode::Incandescent,
+                AwbPreset::Fluorescent => controls::AwbMode::Fluorescent,
             });
         }
         Setting::Manual(Awb::Kelvin(k)) => {

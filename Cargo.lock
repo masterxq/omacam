@@ -898,9 +898,9 @@ checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
 
 [[package]]
 name = "libcamera"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0af3de3417824209a2f1619bce9c2b19aca5bdeb4233376208fcea87e6104f36"
+checksum = "edeabdbd58d648d818e8254bd4a98af73a8417071a60cb7250dd177003fa2f04"
 dependencies = [
  "bitflags",
  "drm-fourcc",
@@ -915,9 +915,9 @@ dependencies = [
 
 [[package]]
 name = "libcamera-sys"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb33a6d621530b7d10c25d8871d86615e84249854d8e5974812ca77458df9253"
+checksum = "3e902fef56603fd2fe12265e82448a53c2e7377017e91dc505081bc111c01ceb"
 dependencies = [
  "bindgen",
  "cc",

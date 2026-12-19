@@ -13,7 +13,7 @@ bin/build
 libcamera`; the binary lands in `target/release/omacam`. It needs Rust,
 clang (bindgen for `libcamera-sys`), pkgconf, and the libraries in the
 `pkgbuild/PKGBUILD` `depends` with their headers: gtk4, libadwaita,
-libcamera 0.7 and libjpeg-turbo. `bin/install` builds and installs the
+libcamera 0.8 and libjpeg-turbo. `bin/install` builds and installs the
 pacman package.
 
 Without libcamera (a laptop), `cargo build` builds the app without the real
