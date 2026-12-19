@@ -431,8 +431,11 @@ pub fn merge_burst(
 }
 
 /// Where libcamera's simple pipeline looks for a sensor's tuning file, in
-/// order.
-const TUNING_DIRS: [&str; 2] = [
+/// order: its software ISP IPA is "softisp" since libcamera 0.8, "simple"
+/// before.
+const TUNING_DIRS: [&str; 4] = [
+    "/etc/libcamera/ipa/softisp",
+    "/usr/share/libcamera/ipa/softisp",
     "/etc/libcamera/ipa/simple",
     "/usr/share/libcamera/ipa/simple",
 ];
