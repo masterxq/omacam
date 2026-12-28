@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::backend::{CameraInfo, Location, Size};
+use crate::backend::{CameraInfo, Caps, Location, Size};
 use crate::flash::{FlashSpec, Led};
 
 /// What a camera does in the app.
@@ -31,6 +31,17 @@ impl Role {
     pub fn faces_front(self) -> bool {
         self == Role::Front
     }
+}
+
+/// How a camera meters the whole frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Metering {
+    /// Every part counts the same.
+    #[default]
+    Matrix,
+    /// The center counts more.
+    Center,
 }
 
 /// One camera.
@@ -147,6 +158,9 @@ struct TableFile {
     /// The app takes Night and HDR bursts of its own (see
     /// [`TableSpec::bursts`]); true when left out.
     bursts: Option<bool>,
+    /// How the whole frame is metered (see [`TableSpec::metering`]).
+    #[serde(default)]
+    metering: Metering,
     /// Photos keep the frame's pixels as they are and record the turn
     /// upright in EXIF (see [`TableSpec::exif_orientation`]).
     #[serde(default)]
@@ -225,6 +239,7 @@ pub enum TableError {
 pub struct TableSpec {
     max_zoom: f64,
     bursts: bool,
+    metering: Metering,
     exif_orientation: bool,
     jpeg_encoder: Option<String>,
     video_encoder: Option<String>,
@@ -327,6 +342,7 @@ impl TableSpec {
         Ok(TableSpec {
             max_zoom,
             bursts: file.bursts.unwrap_or(true),
+            metering: file.metering,
             exif_orientation: file.exif_orientation,
             jpeg_encoder: file.jpeg_encoder.filter(|n| !n.is_empty()),
             video_encoder: file.video_encoder.filter(|n| !n.is_empty()),
@@ -379,6 +395,7 @@ impl TableSpec {
         TableSpec {
             max_zoom: DEFAULT_MAX_ZOOM,
             bursts: true,
+            metering: Metering::default(),
             exif_orientation: false,
             jpeg_encoder: None,
             video_encoder: None,
@@ -428,6 +445,11 @@ impl TableSpec {
         self.renderer.as_deref()
     }
 
+    /// How the camera meters the whole frame when no point is tapped.
+    pub fn metering(&self) -> Metering {
+        self.metering
+    }
+
     /// The flash LED: which one, how bright, and when auto fires.
     pub fn flash(&self) -> &FlashSpec {
         &self.flash
@@ -436,6 +458,10 @@ impl TableSpec {
     /// Match the table against the cameras present.
     pub fn resolve(&self, cameras: &[CameraInfo]) -> LensTable {
         let mut lenses = Vec::new();
+        let caps = |cam: &CameraInfo| Caps {
+            center_weighted: self.metering == Metering::Center,
+            ..cam.caps.clone()
+        };
         for cam in cameras {
             if let Some(e) = self.entries.iter().find(|e| e.id == cam.id) {
                 lenses.push(Lens {
@@ -454,7 +480,7 @@ impl TableSpec {
                     autofocus: e.autofocus && cam.autofocus,
                     af_windows: cam.af_windows,
                     crop_maximum: cam.crop_maximum,
-                    caps: cam.caps.clone(),
+                    caps: caps(cam),
                     base_iso: e.base_iso.unwrap_or(DEFAULT_BASE_ISO),
                     mirror: e.mirror,
                     rotation: e.rotation.unwrap_or(cam.rotation % 360),
@@ -497,7 +523,7 @@ impl TableSpec {
                 autofocus: cam.autofocus,
                 af_windows: cam.af_windows,
                 crop_maximum: cam.crop_maximum,
-                caps: cam.caps.clone(),
+                caps: caps(cam),
                 base_iso: DEFAULT_BASE_ISO,
                 mirror: role == Role::Front,
                 rotation: cam.rotation % 360,
@@ -716,6 +742,21 @@ mod tests {
         let front = t.get(t.by_role(Role::Front).expect("front"));
         assert!(front.mirror && !front.autofocus);
         assert_eq!(front.still, Some(Size::new(2304, 1728)));
+    }
+
+    #[test]
+    fn the_table_chooses_the_metering_of_the_whole_frame() {
+        let cams = cheetah_cameras();
+        for spec in [TableSpec::cheetah(), TableSpec::lisbon()] {
+            assert_eq!(spec.metering(), Metering::Matrix);
+        }
+        let even = TableSpec::cheetah().resolve(&cams);
+        assert!(even.lenses().iter().all(|l| !l.caps.center_weighted));
+        let center = TableSpec::parse("metering = \"center\"\n").unwrap();
+        let t = center.resolve(&cams);
+        assert!(!t.lenses().is_empty());
+        assert!(t.lenses().iter().all(|l| l.caps.center_weighted));
+        assert!(TableSpec::parse("metering = \"sometimes\"\n").is_err());
     }
 
     #[test]

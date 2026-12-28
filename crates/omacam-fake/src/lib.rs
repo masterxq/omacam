@@ -26,6 +26,7 @@ pub fn full_caps(movable_lens: bool) -> omacam_core::backend::Caps {
         lens_position: movable_lens.then_some((0.0, 1.0)),
         ae_enable: true,
         ae_metering: true,
+        center_weighted: false,
         af_pause: true,
         color_gains: Some((0.25, 4.0)),
     }

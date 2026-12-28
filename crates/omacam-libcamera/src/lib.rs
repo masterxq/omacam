@@ -1272,6 +1272,8 @@ fn caps(map: &ControlInfoMap) -> Caps {
         ae_enable: has(<controls::AeEnable as ControlEntry>::ID),
         ae_metering: has(<controls::AeMeteringMode as ControlEntry>::ID)
             && has(<controls::AfWindows as ControlEntry>::ID),
+        // The lens table's choice, not the camera's.
+        center_weighted: false,
         af_pause: has(<controls::AfPause as ControlEntry>::ID),
         color_gains: color_gains_range(map)
             .filter(|_| has(<controls::AwbEnable as ControlEntry>::ID)),
@@ -1312,6 +1314,8 @@ fn set_settings(list: &mut ControlList, s: &ExposureSettings, awb_modes: bool) {
     }
     let _ = list.set(if s.spot {
         controls::AeMeteringMode::Spot
+    } else if s.center_weighted {
+        controls::AeMeteringMode::CentreWeighted
     } else {
         controls::AeMeteringMode::Matrix
     });

@@ -107,6 +107,9 @@ pub struct Caps {
     pub ae_enable: bool,
     /// AeMeteringMode, so a tap can meter its window (Spot).
     pub ae_metering: bool,
+    /// Weight the center when the whole frame is metered (from the lens
+    /// table, [`crate::lens::TableSpec::metering`]).
+    pub center_weighted: bool,
     /// AfPause, to hold continuous focus (AF lock).
     pub af_pause: bool,
     /// ColourGains [red, blue] range (with AwbEnable off): white balance by
@@ -424,6 +427,9 @@ pub struct ExposureSettings {
     pub af_hold: bool,
     /// Meter the focus window (AeMeteringMode Spot) instead of the frame.
     pub spot: bool,
+    /// Meter the frame with more weight on its center (AeMeteringMode
+    /// CentreWeighted), not evenly (Matrix).
+    pub center_weighted: bool,
 }
 
 /// A one-shot focus scan.
