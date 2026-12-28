@@ -757,6 +757,7 @@ mod tests {
         assert!(!t.lenses().is_empty());
         assert!(t.lenses().iter().all(|l| l.caps.center_weighted));
         assert!(TableSpec::parse("metering = \"sometimes\"\n").is_err());
+        assert_eq!(TableSpec::enchilada().metering(), Metering::Center);
     }
 
     #[test]
