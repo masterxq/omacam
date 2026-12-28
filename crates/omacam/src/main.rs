@@ -331,6 +331,18 @@ fn init_logging() {
     }
 }
 
+/// Have GTK draw with the renderer the lens table names, unless the user
+/// chose one.
+fn choose_renderer(cli: &Cli) {
+    if std::env::var_os("GSK_RENDERER").is_some() {
+        return;
+    }
+    if let Some(renderer) = cli.lens_table().renderer() {
+        // SAFETY: called in main before GTK and any thread start.
+        unsafe { std::env::set_var("GSK_RENDERER", renderer) };
+    }
+}
+
 fn main() -> gtk::glib::ExitCode {
     init_logging();
     let cli = Cli::parse();
@@ -365,5 +377,6 @@ fn main() -> gtk::glib::ExitCode {
             }
         };
     }
+    choose_renderer(&cli);
     app::run(cli)
 }

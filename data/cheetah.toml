@@ -34,6 +34,10 @@
 #   /sys/class/video4linux/*/name has it) to record videos with, through
 #   GStreamer's v4l2h264enc. Videos are encoded on the CPU when it is left
 #   out, as here, when no such device is there, or when it fails.
+# renderer: the renderer GTK draws with, as GSK_RENDERER names it ("gl",
+#   "vulkan"), for a phone where GTK's own choice draws the viewfinder
+#   badly. Left out, as here, GTK chooses. The environment variable, where
+#   set, goes first.
 # rotation: leave out to use libcamera's Rotation property.
 # base_iso: ISO at analog gain 1, to show and record gain as ISO
 #   (ISO = gain x base_iso). 50 for each sensor, an estimate: no published

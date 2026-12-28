@@ -99,7 +99,10 @@ skips frames instead of queueing 9 MB copies.
   YUYV and NV12 frames are taken as they are (with the stream's matrix and
   range), drawn by GTK as YUV memory textures (GTK 4.20), recorded as YUY2
   or NV12, and turned into RGB only for photos, merges, metering and the
-  histogram (`omacam_core::pixels`).
+  histogram (`omacam_core::pixels`). Whether the GPU converts them depends
+  on GTK's renderer: with Vulkan on the Moto G60s (panvk) GTK does it on
+  the CPU (`GSK_DEBUG=fallback` says so), so its lens table asks for OpenGL
+  (`renderer`), unless GSK_RENDERER is set.
 - **A video stream**, where the lens table names one (`video`, the Moto
   G60s's 1920x1080 from the full sensor width): video mode streams the
   camera's video role at that size instead of the preview, and the

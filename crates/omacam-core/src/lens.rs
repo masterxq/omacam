@@ -157,6 +157,8 @@ struct TableFile {
     /// The name of a hardware H.264 encoder's V4L2 node (see
     /// [`TableSpec::video_encoder`]).
     video_encoder: Option<String>,
+    /// GTK's renderer (see [`TableSpec::renderer`]).
+    renderer: Option<String>,
     /// The flash LED (see [`crate::flash`]).
     flash: Option<FlashEntry>,
     #[serde(default, rename = "lens")]
@@ -226,6 +228,7 @@ pub struct TableSpec {
     exif_orientation: bool,
     jpeg_encoder: Option<String>,
     video_encoder: Option<String>,
+    renderer: Option<String>,
     flash: FlashSpec,
     entries: Vec<LensEntry>,
 }
@@ -325,6 +328,7 @@ impl TableSpec {
             exif_orientation: file.exif_orientation,
             jpeg_encoder: file.jpeg_encoder.filter(|n| !n.is_empty()),
             video_encoder: file.video_encoder.filter(|n| !n.is_empty()),
+            renderer: file.renderer.filter(|n| !n.is_empty()),
             flash,
             entries: file.lenses,
         })
@@ -370,6 +374,7 @@ impl TableSpec {
             exif_orientation: false,
             jpeg_encoder: None,
             video_encoder: None,
+            renderer: None,
             flash: FlashSpec::default(),
             entries: Vec::new(),
         }
@@ -407,6 +412,12 @@ impl TableSpec {
     /// it fails.
     pub fn video_encoder(&self) -> Option<&str> {
         self.video_encoder.as_deref()
+    }
+
+    /// The renderer GTK draws with, as GSK_RENDERER names it, or None for
+    /// GTK's own choice. The environment variable goes first.
+    pub fn renderer(&self) -> Option<&str> {
+        self.renderer.as_deref()
     }
 
     /// The flash LED: which one, how bright, and when auto fires.
@@ -691,6 +702,16 @@ mod tests {
         assert_eq!(TableSpec::lisbon().video_encoder(), Some("mtk-vcodec-enc"));
         let none = TableSpec::parse("video_encoder = \"\"\n").unwrap();
         assert_eq!(none.video_encoder(), None);
+    }
+
+    #[test]
+    fn gtk_picks_the_renderer_unless_the_table_says() {
+        for spec in [TableSpec::cheetah(), TableSpec::tegu(), TableSpec::empty()] {
+            assert_eq!(spec.renderer(), None);
+        }
+        assert_eq!(TableSpec::lisbon().renderer(), Some("gl"));
+        let none = TableSpec::parse("renderer = \"\"\n").unwrap();
+        assert_eq!(none.renderer(), None);
     }
 
     #[test]
