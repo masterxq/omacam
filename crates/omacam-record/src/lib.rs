@@ -214,6 +214,19 @@ fn have(element: &str) -> bool {
     gst::ElementFactory::find(element).is_some()
 }
 
+/// Whether PipeWire has a source of sound. True when it can't be told.
+fn has_microphone() -> bool {
+    let Some(provider) = gst::DeviceProviderFactory::by_name("pipewiredeviceprovider") else {
+        return true;
+    };
+    if provider.start().is_err() {
+        return true;
+    }
+    let devices = provider.devices();
+    provider.stop();
+    devices.iter().any(|d| d.has_classes("Audio/Source"))
+}
+
 /// Start GStreamer (once per process).
 pub fn init() -> Result<()> {
     gst::init()?;
@@ -240,8 +253,8 @@ const HARDWARE_STALL: Duration = Duration::from_secs(3);
 const MICROPHONE_WAIT: Duration = Duration::from_secs(3);
 
 /// Start the pipeline. PipeWire's source holds this up for 30 seconds when
-/// there is no microphone. Give up before: the thread has the last hold on
-/// the pipeline then, and ends it when the source lets go.
+/// the microphone doesn't open. Give up before: the thread has the last hold
+/// on the pipeline then, and ends it when the source lets go.
 fn play(inner: &std::sync::Arc<Inner>) -> Result<()> {
     let (done, wait) = std::sync::mpsc::channel();
     let inner = inner.clone();
@@ -647,7 +660,11 @@ impl Recorder {
         }
     }
 
-    fn start_sound(config: Config) -> Result<Recorder> {
+    fn start_sound(mut config: Config) -> Result<Recorder> {
+        if config.audio == Audio::PipeWire && !has_microphone() {
+            tracing::warn!("no microphone: recording without sound");
+            config.audio = Audio::None;
+        }
         match Recorder::start_with(config.clone()) {
             Ok(r) => Ok(r),
             Err(e) if config.audio == Audio::PipeWire => {
