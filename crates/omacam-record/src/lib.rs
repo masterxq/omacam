@@ -236,6 +236,27 @@ const HARDWARE_NAME: &str = "enc";
 /// come in before it counts as stuck.
 const HARDWARE_STALL: Duration = Duration::from_secs(3);
 
+/// How long the microphone may take to open.
+const MICROPHONE_WAIT: Duration = Duration::from_secs(3);
+
+/// Start the pipeline. PipeWire's source holds this up for 30 seconds when
+/// there is no microphone. Give up before: the thread has the last hold on
+/// the pipeline then, and ends it when the source lets go.
+fn play(inner: &std::sync::Arc<Inner>) -> Result<()> {
+    let (done, wait) = std::sync::mpsc::channel();
+    let inner = inner.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(inner.pipeline.set_state(gst::State::Playing));
+    });
+    match wait.recv_timeout(MICROPHONE_WAIT) {
+        Ok(result) => {
+            result?;
+            Ok(())
+        }
+        Err(_) => Err(Error::Pipeline("the microphone doesn't open".into())),
+    }
+}
+
 /// What this process knows of the hardware encoder.
 static HARDWARE: AtomicU8 = AtomicU8::new(UNTRIED);
 const UNTRIED: u8 = 0;
@@ -853,7 +874,7 @@ impl Recorder {
             let mut feed = rec.inner.feed.lock().unwrap();
             rec.inner.apply(&mut feed, 0, (0.0, 0.0));
         }
-        rec.inner.pipeline.set_state(gst::State::Playing)?;
+        play(&rec.inner)?;
         // A source that can't open (no microphone) fails at once; wait a
         // moment for that, not for the whole start (frames before PLAYING
         // are dropped, and the file starts at the first one after).
