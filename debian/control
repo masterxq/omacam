@@ -28,7 +28,8 @@ Depends: ${shlibs:Depends},
          gstreamer1.0-plugins-base,
          gstreamer1.0-plugins-good,
          gstreamer1.0-pipewire
-Recommends: gstreamer1.0-plugins-ugly,
+Recommends: gstreamer1.0-plugins-bad,
+            gstreamer1.0-plugins-ugly,
             sound-theme-freedesktop,
             pipewire-bin
 Suggests: iio-sensor-proxy,
@@ -42,7 +43,8 @@ Description: phone camera app on libcamera
  full-resolution mode, video as H.264/Opus in MP4.
  .
  Video needs the x264 or openh264 encoder of GStreamer (x264enc from
- gstreamer1.0-plugins-ugly); the shutter sound plays camera-shutter.oga
+ gstreamer1.0-plugins-ugly) or, where the lens table names one, a V4L2
+ H.264 encoder (with h264parse from gstreamer1.0-plugins-bad); the shutter sound plays camera-shutter.oga
  with canberra-gtk-play, pw-play or paplay.
  .
  omacam takes the place of plasma-camera, which plasma-mobile-full

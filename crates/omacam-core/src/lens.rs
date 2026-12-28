@@ -154,6 +154,9 @@ struct TableFile {
     /// The name of a hardware JPEG encoder's V4L2 node (see
     /// [`TableSpec::jpeg_encoder`]).
     jpeg_encoder: Option<String>,
+    /// The name of a hardware H.264 encoder's V4L2 node (see
+    /// [`TableSpec::video_encoder`]).
+    video_encoder: Option<String>,
     /// The flash LED (see [`crate::flash`]).
     flash: Option<FlashEntry>,
     #[serde(default, rename = "lens")]
@@ -222,6 +225,7 @@ pub struct TableSpec {
     bursts: bool,
     exif_orientation: bool,
     jpeg_encoder: Option<String>,
+    video_encoder: Option<String>,
     flash: FlashSpec,
     entries: Vec<LensEntry>,
 }
@@ -320,6 +324,7 @@ impl TableSpec {
             bursts: file.bursts.unwrap_or(true),
             exif_orientation: file.exif_orientation,
             jpeg_encoder: file.jpeg_encoder.filter(|n| !n.is_empty()),
+            video_encoder: file.video_encoder.filter(|n| !n.is_empty()),
             flash,
             entries: file.lenses,
         })
@@ -364,6 +369,7 @@ impl TableSpec {
             bursts: true,
             exif_orientation: false,
             jpeg_encoder: None,
+            video_encoder: None,
             flash: FlashSpec::default(),
             entries: Vec::new(),
         }
@@ -393,6 +399,14 @@ impl TableSpec {
     /// there or it fails.
     pub fn jpeg_encoder(&self) -> Option<&str> {
         self.jpeg_encoder.as_deref()
+    }
+
+    /// The name of the V4L2 H.264 encoder to record videos with (as
+    /// /sys/class/video4linux/*/name says it), or None to encode them on
+    /// the CPU. Videos fall back to the CPU when no such node is there or
+    /// it fails.
+    pub fn video_encoder(&self) -> Option<&str> {
+        self.video_encoder.as_deref()
     }
 
     /// The flash LED: which one, how bright, and when auto fires.
@@ -667,6 +681,16 @@ mod tests {
         assert_eq!(t.jpeg_encoder(), Some("enc"));
         let none = TableSpec::parse("jpeg_encoder = \"\"\n").unwrap();
         assert_eq!(none.jpeg_encoder(), None);
+    }
+
+    #[test]
+    fn the_video_encoder_is_off_unless_the_table_says() {
+        for spec in [TableSpec::cheetah(), TableSpec::tegu(), TableSpec::empty()] {
+            assert_eq!(spec.video_encoder(), None);
+        }
+        assert_eq!(TableSpec::lisbon().video_encoder(), Some("mtk-vcodec-enc"));
+        let none = TableSpec::parse("video_encoder = \"\"\n").unwrap();
+        assert_eq!(none.video_encoder(), None);
     }
 
     #[test]

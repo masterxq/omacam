@@ -76,6 +76,9 @@
 #   turn.
 # jpeg_encoder: the MT6785's JPEG encoder (mtk-jpeg-enc, a driver of the
 #   kernel's), which takes the ISP's NV12 (BT.601, full range) as it is.
+# video_encoder: the MT6785's H.264 encoder (mtk-vcodec-enc, a driver of the
+#   kernel's), up to 1080p at about 70 frames a second. x264 takes two and a
+#   half of the eight cores for 1080p at 30, OpenH264 can't keep up.
 # flash: the white LED beside the back cameras, on the MT6360's FLED1
 #   (white:flash-1). Its steps are 25 mA plus 12.5 mA each; the device tree
 #   caps them at 13 (175 mA), the torch current of the stock camera, which
@@ -99,6 +102,7 @@ max_zoom = 10.0
 bursts = false
 exif_orientation = true
 jpeg_encoder = "mtk-jpeg-enc"
+video_encoder = "mtk-vcodec-enc"
 
 [flash]
 led = "white:flash-1"

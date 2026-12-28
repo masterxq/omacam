@@ -11,15 +11,17 @@
 //!   -> opusenc -> muxer
 //! ```
 //!
-//! The gs201's hardware codec (MFC) has no mainline driver, so encoding is
-//! on the CPU: H.264 by x264 (gst-plugins-ugly) or OpenH264 (-bad) in MP4,
-//! else VP8 (libvpx, -good) in WebM. Audio is Opus (CAMERA-APP-PLAN Q11),
-//! which MP4 carries too. Frames and audio are timestamped on the
+//! Encoding is on the CPU: H.264 by x264 (gst-plugins-ugly) or OpenH264
+//! (-bad) in MP4, else VP8 (libvpx, -good) in WebM. Where the lens table
+//! names a V4L2 H.264 encoder ([`hardware_codec`]), that encodes instead,
+//! and the CPU takes over when it fails. Audio is Opus (CAMERA-APP-PLAN
+//! Q11), which MP4 carries too. Frames and audio are timestamped on the
 //! pipeline's clock as they arrive, which keeps them in sync to within a
 //! frame.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -35,6 +37,9 @@ pub enum Error {
     State(#[from] gst::StateChangeError),
     #[error("no video encoder: install gst-plugins-ugly (x264enc), gst-plugins-bad (openh264enc) or gst-plugins-good (vp8enc)")]
     NoEncoder,
+    /// The hardware encoder failed before its first picture: no file.
+    #[error("the encoder gave no picture")]
+    NothingEncoded,
     #[error("recording failed: {0}")]
     Pipeline(String),
 }
@@ -93,11 +98,32 @@ impl InputFormat {
             _ => None,
         }
     }
+
+    /// The colorimetry the hardware encoder gets. The V4L2 encoder drivers
+    /// name the BT.601 matrix in the stream only for SMPTE 170M colors:
+    /// for sRGB primaries with that matrix (V4L2's JPEG colors, what a
+    /// camera's ISP gives) they leave it unspecified, and players then
+    /// assume BT.709 at this size. So BT.601 frames go in as SMPTE 170M,
+    /// range kept. RGB frames are converted to BT.709.
+    fn encoder_colorimetry(self) -> &'static str {
+        match self {
+            InputFormat::Yuy2(c) | InputFormat::Nv12(c) => match (c.bt709, c.limited) {
+                (false, false) => "1:4:16:4",
+                (false, true) => "2:4:16:4",
+                (true, false) => "1:3:5:1",
+                (true, true) => "2:3:5:1",
+            },
+            _ => "2:3:5:1",
+        }
+    }
 }
 
 /// The encoder and container, in order of preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
+    /// v4l2h264enc, H.264 by a hardware encoder, in MP4. Never picked by
+    /// [`best_codec`], only by [`hardware_codec`].
+    V4l2H264,
     /// x264enc, H.264 in MP4.
     X264,
     /// openh264enc, H.264 in MP4.
@@ -111,13 +137,27 @@ impl Codec {
 
     pub fn extension(self) -> &'static str {
         match self {
-            Codec::X264 | Codec::OpenH264 => "mp4",
+            Codec::V4l2H264 | Codec::X264 | Codec::OpenH264 => "mp4",
             Codec::Vp8 => "webm",
         }
     }
 
+    pub fn hardware(self) -> bool {
+        self == Codec::V4l2H264
+    }
+
     fn needed(self) -> &'static [&'static str] {
         match self {
+            Codec::V4l2H264 => &[
+                HARDWARE_ENCODER,
+                "h264parse",
+                "mp4mux",
+                "videocrop",
+                "videoconvert",
+                "videoscale",
+                "videoflip",
+                "taginject",
+            ],
             // x264enc gives mp4mux the avc stream format itself: no parser,
             // so no gst-plugins-bad.
             Codec::X264 => &["x264enc", "mp4mux", "videocrop", "videoflip", "taginject"],
@@ -137,6 +177,15 @@ impl Codec {
     fn chain(self, bitrate_kbps: u32, fps: u32) -> String {
         let keyint = fps * 2;
         match self {
+            // Level 4 takes 1080p30, 4.2 1080p60; the driver raises it when
+            // the size or the bitrate ask for more.
+            Codec::V4l2H264 => format!(
+                "{HARDWARE_ENCODER} name={HARDWARE_NAME} \
+                 extra-controls=\"controls,video_bitrate={},video_gop_size={keyint}\" \
+                 ! video/x-h264,profile=high,level=(string){} ! h264parse",
+                bitrate_kbps * 1000,
+                if fps > 30 { "4.2" } else { "4" },
+            ),
             Codec::X264 => format!(
                 "x264enc speed-preset=ultrafast tune=zerolatency bitrate={bitrate_kbps} \
                  key-int-max={keyint} threads=0 \
@@ -155,7 +204,7 @@ impl Codec {
 
     fn muxer(self) -> &'static str {
         match self {
-            Codec::X264 | Codec::OpenH264 => "mp4mux",
+            Codec::V4l2H264 | Codec::X264 | Codec::OpenH264 => "mp4mux",
             Codec::Vp8 => "webmmux",
         }
     }
@@ -176,6 +225,94 @@ pub fn best_codec() -> Option<Codec> {
     Codec::PREFERENCE
         .into_iter()
         .find(|c| c.needed().iter().all(|e| have(e)))
+}
+
+/// GStreamer's element for the first V4L2 H.264 encoder.
+const HARDWARE_ENCODER: &str = "v4l2h264enc";
+/// What it is called in our pipelines.
+const HARDWARE_NAME: &str = "enc";
+
+/// How long a hardware encoder may hold back every picture while frames
+/// come in before it counts as stuck.
+const HARDWARE_STALL: Duration = Duration::from_secs(3);
+
+/// What this process knows of the hardware encoder.
+static HARDWARE: AtomicU8 = AtomicU8::new(UNTRIED);
+const UNTRIED: u8 = 0;
+const WORKS: u8 = 1;
+const FAILED: u8 = 2;
+
+/// The hardware codec, where the V4L2 H.264 encoder is the device called
+/// `node` (as /sys/class/video4linux/*/name says it) and encodes a few
+/// frames of the wanted size, tried once per process. None when it is
+/// missing or has failed in this process: record with [`best_codec`].
+pub fn hardware_codec(node: &str, width: u32, height: u32) -> Option<Codec> {
+    let codec = Codec::V4l2H264;
+    if HARDWARE.load(Ordering::Relaxed) == UNTRIED {
+        let since = Instant::now();
+        let result = try_hardware(node, width, height);
+        let ms = since.elapsed().as_millis() as u64;
+        match &result {
+            Ok(()) => tracing::info!(node, ms, "hardware video encoder works"),
+            Err(e) => {
+                tracing::warn!(node, ms, error = %e, "no hardware video encoder: encoding on the CPU");
+            }
+        }
+        HARDWARE.store(
+            if result.is_ok() { WORKS } else { FAILED },
+            Ordering::Relaxed,
+        );
+    }
+    (HARDWARE.load(Ordering::Relaxed) == WORKS).then_some(codec)
+}
+
+fn try_hardware(node: &str, width: u32, height: u32) -> Result<()> {
+    let codec = Codec::V4l2H264;
+    if !codec.needed().iter().all(|e| have(e)) {
+        return Err(Error::NoEncoder);
+    }
+    let pipeline = gst::parse::launch(&format!(
+        "videotestsrc num-buffers=3 pattern=black \
+         ! video/x-raw,format=NV12,width={width},height={height},framerate=30/1 \
+         ! {} ! fakesink sync=false",
+        codec.chain(4000, 30)
+    ))?
+    .downcast::<gst::Pipeline>()
+    .map_err(|_| Error::Pipeline("not a pipeline".into()))?;
+    let result = (|| {
+        // Opens the device: from here on the element knows which it is.
+        pipeline.set_state(gst::State::Ready)?;
+        let device = pipeline
+            .by_name(HARDWARE_NAME)
+            .and_then(|e| e.property::<Option<String>>("device"))
+            .unwrap_or_default();
+        let name = Path::new(&device)
+            .file_name()
+            .map(|n| Path::new("/sys/class/video4linux").join(n).join("name"))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        if name.trim() != node {
+            return Err(Error::Pipeline(format!(
+                "{HARDWARE_ENCODER} is {device} ({})",
+                name.trim()
+            )));
+        }
+        pipeline.set_state(gst::State::Playing)?;
+        let bus = pipeline
+            .bus()
+            .ok_or_else(|| Error::Pipeline("no bus".into()))?;
+        let msg = bus.timed_pop_filtered(
+            gst::ClockTime::from_seconds(2),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        match msg.as_ref().map(|m| m.view()) {
+            Some(gst::MessageView::Eos(_)) => Ok(()),
+            Some(gst::MessageView::Error(e)) => Err(Error::Pipeline(e.error().to_string())),
+            _ => Err(Error::Pipeline("no picture within 2 s".into())),
+        }
+    })();
+    let _ = pipeline.set_state(gst::State::Null);
+    result
 }
 
 /// Where the sound comes from.
@@ -237,6 +374,20 @@ impl Input {
             caps = caps.field("colorimetry", c);
         }
         caps.build()
+    }
+
+    /// The caps for `codec`'s pipeline. A hardware encoder's rate control
+    /// needs the frame rate; the frames keep their own timestamps.
+    fn caps_for(&self, codec: Codec, fps: u32) -> gst::Caps {
+        let mut caps = self.caps();
+        if codec.hardware() {
+            let c = caps.make_mut();
+            c.set("framerate", gst::Fraction::new(fps as i32, 1));
+            if self.format.colorimetry().is_some() {
+                c.set("colorimetry", self.format.encoder_colorimetry());
+            }
+        }
+        caps
     }
 }
 
@@ -364,6 +515,15 @@ struct Timing {
     end: Option<gst::ClockTime>,
     last: Option<gst::ClockTime>,
     frames: u64,
+    /// Encoded pictures, and since when the encoder owes the next one: the
+    /// last one, or the first frame after a pause.
+    encoded: u64,
+    encoded_at: Option<Instant>,
+    /// Why the hardware encoder's part of the pipeline is dead.
+    failed: Option<String>,
+    /// An error elsewhere in the pipeline, met while looking for those of
+    /// the hardware encoder.
+    error: Option<String>,
 }
 
 /// The cameras' frames on their way to the crop: every input seen, which
@@ -394,6 +554,7 @@ struct Inner {
     /// The queues straight before the muxer: their pads carry the offset
     /// that puts the first frame at zero.
     video_out: gst::Pad,
+    video_in: gst::Pad,
     audio_out: Option<gst::Pad>,
     config: Config,
     timing: std::sync::Mutex<Timing>,
@@ -401,6 +562,12 @@ struct Inner {
 }
 
 impl Inner {
+    /// The pipeline clock's running time, once the pipeline runs.
+    fn now(&self) -> Option<gst::ClockTime> {
+        let (clock, base) = (self.pipeline.clock()?, self.pipeline.base_time()?);
+        Some(clock.time().saturating_sub(base))
+    }
+
     /// Set the crop (and the flip) for a frame of `input` shown with
     /// `shift`. Called in the streaming thread, before the crop sees it.
     fn apply(&self, feed: &mut Feed, input: usize, shift: (f64, f64)) {
@@ -441,8 +608,25 @@ pub struct Tap {
 
 impl Recorder {
     /// Build and start the pipeline. With PipeWire audio, falls back to a
-    /// silent recording when the microphone can't be opened.
+    /// silent recording when the microphone can't be opened; with a
+    /// hardware encoder, to the CPU when it can't be.
     pub fn start(config: Config) -> Result<Recorder> {
+        match Recorder::start_sound(config.clone()) {
+            Err(e) if config.codec.hardware() => {
+                tracing::warn!(error = %e, "hardware video encoder failed: encoding on the CPU");
+                HARDWARE.store(FAILED, Ordering::Relaxed);
+                let codec = best_codec().ok_or(Error::NoEncoder)?;
+                Recorder::start_sound(Config {
+                    path: config.path.with_extension(codec.extension()),
+                    codec,
+                    ..config
+                })
+            }
+            r => r,
+        }
+    }
+
+    fn start_sound(config: Config) -> Result<Recorder> {
         match Recorder::start_with(config.clone()) {
             Ok(r) => Ok(r),
             Err(e) if config.audio == Audio::PipeWire => {
@@ -486,6 +670,30 @@ impl Recorder {
                  ! queue name=aq {big} ! mux."
             ),
         };
+        // The scaler's bilinear by default. The hardware encoder takes NV12:
+        // GStreamer converts YUY2 to I420 and I420 to NV12, and scales NV12,
+        // each with code of its own; in one step, or scaling I420, it goes
+        // through its generic converter, at two to three times the CPU time.
+        // The colorimetry is fixed because the encoder element prefers
+        // BT.709, which would turn every pixel.
+        let (ow, oh) = (c.out_width, c.out_height);
+        let scale = if c.codec.hardware() {
+            let col = format!(
+                "colorimetry=(string)\"{}\"",
+                c.input.format.encoder_colorimetry()
+            );
+            format!(
+                "videoconvert ! video/x-raw,format=I420,{col} \
+                 ! videoconvert ! video/x-raw,format=NV12,{col} \
+                 ! videoscale add-borders=false \
+                 ! video/x-raw,format=NV12,width={ow},height={oh},pixel-aspect-ratio=1/1,{col}"
+            )
+        } else {
+            format!(
+                "videoconvertscale add-borders=false n-threads=4 \
+                 ! video/x-raw,format=I420,width={ow},height={oh},pixel-aspect-ratio=1/1"
+            )
+        };
         // The camera's frames carry their own timestamps (set in push), so
         // appsrc doesn't stamp them. Conversion and scaling run on four
         // threads in one pass, and the encoder in its own thread behind a
@@ -496,15 +704,12 @@ impl Recorder {
             "appsrc name=src is-live=true format=time do-timestamp=false block=false \
              ! queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 leaky=downstream \
              ! videocrop name=crop \
-             ! videoconvertscale add-borders=false n-threads=4 \
-             ! video/x-raw,format=I420,width={ow},height={oh},pixel-aspect-ratio=1/1 \
+             ! {scale} \
              ! videoflip name=flip video-direction=identity \
              ! queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 leaky=downstream \
              ! {chain} ! taginject tags=\"{tags}\" \
              ! queue name=vq {big} ! {muxer} name=mux ! filesink async=false location=\"{location}\" \
              {audio}",
-            ow = c.out_width,
-            oh = c.out_height,
             chain = c.codec.chain(c.bitrate_kbps(), c.fps),
             tags = tags(c),
             muxer = c.codec.muxer(),
@@ -521,12 +726,15 @@ impl Recorder {
         let src = by("src")?
             .downcast::<gst_app::AppSrc>()
             .map_err(|_| Error::Pipeline("src isn't an appsrc".into()))?;
-        src.set_caps(Some(&c.input.caps()));
+        src.set_caps(Some(&c.input.caps_for(c.codec, c.fps)));
         let crop = by("crop")?;
         let flip = by("flip")?;
-        let video_out = by("vq")?
-            .static_pad("src")
-            .ok_or_else(|| Error::Pipeline("no vq pad".into()))?;
+        let vq = by("vq")?;
+        let pad = |name: &str| {
+            vq.static_pad(name)
+                .ok_or_else(|| Error::Pipeline("no vq pad".into()))
+        };
+        let (video_in, video_out) = (pad("sink")?, pad("src")?);
         let aq = pipeline.by_name("aq");
         let audio_out = aq.as_ref().and_then(|q| q.static_pad("src"));
         let feed = Feed {
@@ -544,6 +752,7 @@ impl Recorder {
             crop,
             flip,
             video_out,
+            video_in,
             audio_out,
             config,
             timing: std::sync::Mutex::new(Timing::default()),
@@ -601,6 +810,21 @@ impl Recorder {
                 },
             );
         }
+        // Count the pictures a hardware encoder gives, to notice when it
+        // stops ([`Recorder::failed`]).
+        if inner.config.codec.hardware() {
+            let weak = std::sync::Arc::downgrade(&inner);
+            inner
+                .video_in
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    if let Some(inner) = weak.upgrade() {
+                        let mut t = inner.timing.lock().unwrap();
+                        t.encoded += 1;
+                        t.encoded_at = Some(Instant::now());
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+        }
         // Sound before the first frame or after the last one is dropped,
         // so both tracks cover the same span.
         if let Some(sink) = aq.as_ref().and_then(|q| q.static_pad("sink")) {
@@ -634,7 +858,7 @@ impl Recorder {
         // moment for that, not for the whole start (frames before PLAYING
         // are dropped, and the file starts at the first one after).
         let _ = rec.inner.pipeline.state(gst::ClockTime::from_mseconds(500));
-        if let Some(err) = rec.bus_error() {
+        if let Some((_, err)) = rec.bus_error() {
             let _ = rec.inner.pipeline.set_state(gst::State::Null);
             return Err(Error::Pipeline(err));
         }
@@ -652,14 +876,52 @@ impl Recorder {
         Ok(rec)
     }
 
-    fn bus_error(&self) -> Option<String> {
+    /// The next error on the bus: the element's name and what it says.
+    fn bus_error(&self) -> Option<(String, String)> {
         let bus = self.inner.pipeline.bus()?;
         while let Some(msg) = bus.pop() {
             if let gst::MessageView::Error(e) = msg.view() {
-                return Some(format!("{} ({:?})", e.error(), e.debug()));
+                let from = msg.src().map(|s| s.name().to_string());
+                return Some((
+                    from.unwrap_or_default(),
+                    format!("{} ({:?})", e.error(), e.debug()),
+                ));
             }
         }
         None
+    }
+
+    /// Whether the hardware encoder has given up on this recording: an
+    /// error, or no picture for a few seconds of frames. The recording
+    /// then holds what was encoded until then ([`Recorder::stop`]), and
+    /// [`hardware_codec`] gives none from now on. Ask every now and then;
+    /// always false when encoding on the CPU.
+    pub fn failed(&self) -> bool {
+        if !self.inner.config.codec.hardware() {
+            return false;
+        }
+        let error = self.bus_error();
+        let (error, other) = match error {
+            Some((from, e)) if from == HARDWARE_NAME => (Some(e), None),
+            e => (None, e.map(|(_, e)| e)),
+        };
+        let mut t = self.inner.timing.lock().unwrap();
+        if t.failed.is_none() {
+            t.error = t.error.take().or(other);
+            // Frames come in, but none has come out for long.
+            let stuck = t.encoded_at.is_some_and(|at| at.elapsed() > HARDWARE_STALL)
+                && t.last.is_some_and(|last| {
+                    self.inner
+                        .now()
+                        .is_some_and(|now| now.saturating_sub(last) < gst::ClockTime::SECOND)
+                });
+            t.failed = error.or_else(|| stuck.then(|| "no picture from the encoder".into()));
+            if let Some(e) = &t.failed {
+                tracing::warn!(error = e, "hardware video encoder failed while recording");
+                HARDWARE.store(FAILED, Ordering::Relaxed);
+            }
+        }
+        t.failed.is_some()
     }
 
     pub fn config(&self) -> &Config {
@@ -692,12 +954,24 @@ impl Recorder {
 
     /// Finish the file: end of stream, wait for the muxer to write it.
     pub fn stop(self) -> Result<PathBuf> {
+        let failed = self.failed();
         let inner = &self.inner;
-        {
+        let error = {
             let mut t = inner.timing.lock().unwrap();
             t.end = t.last;
+            t.error.take().filter(|_| !failed)
+        };
+        if let Some(e) = error {
+            inner.pipeline.set_state(gst::State::Null)?;
+            return Err(Error::Pipeline(e));
         }
-        let _ = inner.src.end_of_stream();
+        if failed {
+            // Nothing gets through the encoder any more: end the video
+            // before the muxer, so the file keeps what was encoded.
+            inner.video_in.send_event(gst::event::Eos::new());
+        } else {
+            let _ = inner.src.end_of_stream();
+        }
         // The audio source needs its own end of stream.
         inner.pipeline.send_event(gst::event::Eos::new());
         let bus = inner
@@ -706,7 +980,12 @@ impl Recorder {
             .ok_or_else(|| Error::Pipeline("no bus".into()))?;
         let mut result = Ok(());
         let deadline = gst::ClockTime::from_seconds(10);
-        match bus.timed_pop_filtered(deadline, &[gst::MessageType::Eos, gst::MessageType::Error]) {
+        let wanted: &[gst::MessageType] = if failed {
+            &[gst::MessageType::Eos]
+        } else {
+            &[gst::MessageType::Eos, gst::MessageType::Error]
+        };
+        match bus.timed_pop_filtered(deadline, wanted) {
             Some(msg) => {
                 if let gst::MessageView::Error(e) = msg.view() {
                     result = Err(Error::Pipeline(e.error().to_string()));
@@ -716,6 +995,10 @@ impl Recorder {
         }
         inner.pipeline.set_state(gst::State::Null)?;
         let t = inner.timing.lock().unwrap();
+        if failed && t.encoded == 0 {
+            let _ = std::fs::remove_file(&inner.config.path);
+            return Err(Error::NothingEncoded);
+        }
         let span = match (t.first, t.last) {
             (Some(a), Some(b)) => b.saturating_sub(a).mseconds(),
             _ => 0,
@@ -826,10 +1109,9 @@ impl Tap {
         if data.as_ref().len() < input.bytes_needed() {
             return Err(Error::Pipeline("frame shorter than its size".into()));
         }
-        let (Some(clock), Some(base)) = (inner.pipeline.clock(), inner.pipeline.base_time()) else {
+        let Some(now) = inner.now() else {
             return Ok(()); // not running yet
         };
-        let now = clock.time().saturating_sub(base);
         {
             let mut t = inner.timing.lock().unwrap();
             if t.end.is_some() {
@@ -846,13 +1128,21 @@ impl Tap {
             if t.last.is_some_and(|l| now <= l) {
                 return Ok(()); // never two frames at one time
             }
+            // The first frame, or the first after a pause (a lens switch):
+            // the encoder has had nothing to do until now.
+            if t.last
+                .is_none_or(|l| now.saturating_sub(l) > gst::ClockTime::SECOND)
+            {
+                t.encoded_at = Some(Instant::now());
+            }
             t.last = Some(now);
             t.frames += 1;
         }
         {
             let mut feed = inner.feed.lock().unwrap();
             if caps_change {
-                inner.src.set_caps(Some(&input.caps()));
+                let c = &inner.config;
+                inner.src.set_caps(Some(&input.caps_for(c.codec, c.fps)));
                 feed.caps_for = serial;
             }
             feed.in_flight.push_back((now, serial, shift));
@@ -1054,6 +1344,43 @@ mod tests {
         assert_eq!(st.get::<i32>("width").unwrap(), 1984);
         assert_eq!(st.get::<&str>("colorimetry").unwrap(), "2:3:5:1");
         assert!(caps.is_fixed());
+    }
+
+    #[test]
+    fn the_hardware_encoder_gets_a_rate_and_colors_it_can_name() {
+        gst::init().unwrap();
+        let mut i = Input {
+            format: InputFormat::Yuy2(Yuv::default()),
+            stride: 3840,
+            ..input(1920, 1080)
+        };
+        let fields = |i: &Input, codec| {
+            let caps = i.caps_for(codec, 30);
+            assert!(caps.is_fixed());
+            let st = caps.structure(0).unwrap();
+            (
+                st.get::<String>("colorimetry").ok(),
+                st.get::<gst::Fraction>("framerate").unwrap(),
+            )
+        };
+        let hw = Codec::V4l2H264;
+        let rate = gst::Fraction::new(30, 1);
+        assert_eq!(fields(&i, hw), (Some("1:4:16:4".into()), rate));
+        // The CPU encoders' stay as the camera names them.
+        let unknown = gst::Fraction::new(0, 1);
+        assert_eq!(fields(&i, Codec::X264), (Some("1:4:7:1".into()), unknown));
+        // RGB stays RGB; the converter gives it the encoder's colors.
+        i.format = InputFormat::Bgrx;
+        assert_eq!(fields(&i, hw), (None, rate));
+    }
+
+    #[test]
+    fn the_cpu_encodes_without_the_named_encoder() {
+        init().unwrap();
+        assert!(!Codec::PREFERENCE.iter().any(|c| c.hardware()));
+        assert_eq!(hardware_codec("no such encoder", 1920, 1080), None);
+        // Asked once per process, a failure stays one.
+        assert_eq!(hardware_codec("mtk-vcodec-enc", 1920, 1080), None);
     }
 
     #[test]

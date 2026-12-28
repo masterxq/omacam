@@ -30,6 +30,10 @@
 #   exif_orientation and NV12 frames in JPEG's own color (BT.601, full
 #   range). Photos are encoded on the CPU when it is left out, as here, when
 #   no such device is there, or when it fails.
+# video_encoder: the name of a V4L2 H.264 encoder (as
+#   /sys/class/video4linux/*/name has it) to record videos with, through
+#   GStreamer's v4l2h264enc. Videos are encoded on the CPU when it is left
+#   out, as here, when no such device is there, or when it fails.
 # rotation: leave out to use libcamera's Rotation property.
 # base_iso: ISO at analog gain 1, to show and record gain as ISO
 #   (ISO = gain x base_iso). 50 for each sensor, an estimate: no published

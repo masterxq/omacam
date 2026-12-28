@@ -324,6 +324,17 @@ Two paths, `--display`:
   alone 30.2 fps; with crop, `videoconvertscale` (4 threads) and x264 at
   1080p 30.1 fps, at 720p 30.2 fps. Synthetic 2008x1136 frames through the
   same chain: 36 fps at 1080p, 41 at 720p. So the encoder keeps up at 30.
+- **Where there is one** (`video_encoder` in the lens table, the Moto
+  G60s's `mtk-vcodec-enc`), a V4L2 H.264 encoder takes over through
+  GStreamer's `v4l2h264enc`: high profile, same bitrate
+  (`omacam_record::hardware_codec`). It is tried on three black frames
+  before the first recording. When it is missing, fails there or can't
+  start, x264 or OpenH264 encode as above. When it fails while recording
+  (an error, or no picture for 3 s), the file ends with what it encoded and
+  the recording goes on in a second file, encoded on the CPU, which then
+  stays the encoder until the app is closed. Its frames are NV12 in the
+  camera's own matrix and range, tagged SMPTE 170M for BT.601: the driver
+  leaves the matrix of V4L2's JPEG colors unspecified in the stream.
 - **The container.** MP4 carries Opus (the ISO BMFF Opus mapping):
   mpv (the phone's video player), Firefox, Chromium, VLC and GStreamer play
   it; QuickTime doesn't. Matroska would carry it as well but plays in fewer
@@ -386,8 +397,8 @@ it is (`hwjpeg.rs`), falling back to the CPU when it can't. The file's
 creation time is when recording started. `videocrop` takes the 16:9 middle of the frame and the zoom crop
 (padded rows are cropped off the same way), `videoscale` makes it 1920x1080
 or 1280x720 with square pixels (a fixed pixel aspect ratio: a zoom that
-changed it renegotiated the encoder, which mp4mux refused), and x264
-encodes it. The viewfinder shows the 9:16 frame the video records.
+changed it renegotiated the encoder, which mp4mux refused), and x264 or
+the hardware encoder encodes it. The viewfinder shows the 9:16 frame the video records.
 
 **Switching lenses while recording.** The zoom picks lenses as it does for
 photos (back cameras only; flip and photos wait). The recorder keeps

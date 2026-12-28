@@ -332,6 +332,10 @@ struct App {
     ///
     /// [`TableSpec::jpeg_encoder`]: omacam_core::lens::TableSpec::jpeg_encoder
     jpeg_encoder: Option<String>,
+    /// The hardware video encoder ([`TableSpec::video_encoder`]).
+    ///
+    /// [`TableSpec::video_encoder`]: omacam_core::lens::TableSpec::video_encoder
+    video_encoder: Option<String>,
     /// GeoClue, while location tags are on.
     locator: RefCell<Option<crate::location::Locator>>,
     /// The flash LED, where the phone has one (`flash.rs`).
@@ -602,6 +606,7 @@ fn build(gtk_app: &adw::Application, cli: Cli) {
     let bursts = table.bursts();
     let exif_orientation = table.exif_orientation();
     let jpeg_encoder = table.jpeg_encoder().map(str::to_owned);
+    let video_encoder = table.video_encoder().map(str::to_owned);
 
     // Top: the quick settings. Flash, timer, aspect ratio, HDR or 60 fps;
     // the settings gear at the end.
@@ -951,6 +956,7 @@ fn build(gtk_app: &adw::Application, cli: Cli) {
         bursts,
         exif_orientation,
         jpeg_encoder,
+        video_encoder,
         locator: RefCell::new(None),
         flash_led,
     });
@@ -2687,6 +2693,7 @@ impl App {
             self.turn_controls();
         }
         self.place_picture();
+        self.check_recording();
         if let Some(out) = self.with_controller(|c| c.tick(Instant::now())) {
             let focus = self.controller.borrow().as_ref().is_some_and(|c| {
                 c.view().focus.is_some() || self.viewfinder.decor().ring.is_some()
@@ -2896,11 +2903,17 @@ impl App {
         let Some((w, h, stride, layout)) = self.shown_format.get() else {
             return;
         };
-        let Some(codec) = omacam_record::best_codec() else {
+        let settings = self.settings.borrow().clone();
+        let (out_w, out_h) = settings.video_resolution.size();
+        let codec = self
+            .video_encoder
+            .as_deref()
+            .and_then(|node| omacam_record::hardware_codec(node, out_w, out_h))
+            .or_else(omacam_record::best_codec);
+        let Some(codec) = codec else {
             self.error("No video encoder: install gst-plugins-ugly (x264)");
             return;
         };
-        let settings = self.settings.borrow().clone();
         let dir = self
             .cli
             .output_dir
@@ -2955,7 +2968,6 @@ impl App {
                 longitude: f.longitude,
                 altitude: f.altitude,
             });
-        let (out_w, out_h) = settings.video_resolution.size();
         let config = omacam_record::Config {
             path: omacam_record::next_path(&dir, &stamp, codec.extension()),
             codec,
@@ -3133,10 +3145,30 @@ impl App {
         }
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let result = rec.recorder.stop().map_err(|e| e.to_string());
+            let result = match rec.recorder.stop() {
+                // The recording goes on in a file encoded on the CPU
+                // ([`App::check_recording`]).
+                Err(omacam_record::Error::NothingEncoded) => return,
+                r => r.map_err(|e| e.to_string()),
+            };
             let _ = tx.send_blocking(Msg::VideoSaved(result));
         });
         self.refresh();
+    }
+
+    /// The hardware encoder gave up while recording: what it encoded is
+    /// one file, and the recording goes on in a new one, encoded on the
+    /// CPU.
+    fn check_recording(self: &Rc<Self>) {
+        let failed = self
+            .recording
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| r.recorder.failed());
+        if failed {
+            self.finish_recording(false);
+            self.start_recording();
+        }
     }
 
     fn stop_recording(self: &Rc<Self>) {
