@@ -980,7 +980,7 @@ fn build(gtk_app: &adw::Application, cli: Cli) {
             }
             let fps = if b.is_active() { 60 } else { 30 };
             a.change_settings(|s| s.video_fps = fps);
-            if let Some(out) = a.with_controller(|c| c.set_video_fps(fps)) {
+            if let Some(out) = a.with_controller(|c| c.set_video_fps(fps, Instant::now())) {
                 a.apply(out);
             }
         });
@@ -3237,7 +3237,7 @@ impl App {
             let out = a.with_controller(|c| {
                 let mut out = c.set_low_light(s.low_light, now);
                 out.extend(c.set_hold_lens(!s.switch_lenses_by_zoom, now));
-                out.extend(c.set_video_fps(s.video_fps));
+                out.extend(c.set_video_fps(s.video_fps, Instant::now()));
                 out
             });
             if let Some(out) = out {

@@ -63,6 +63,9 @@ pub struct Lens {
     /// for instead of the preview (the frames feed the viewfinder and the
     /// recording alike). None: video records the preview's frames.
     pub video: Option<Size>,
+    /// The sensor mode for video at 60 frames a second, where the one the
+    /// camera picks for the size of the video is slower.
+    pub video_60: Option<crate::backend::SensorMode>,
     /// How far the lens zooms, relative to its own view: from `min_zoom`
     /// (1 unless the table says) up to `max_zoom` (None: as far as the
     /// table's `max_zoom` for the whole side reaches).
@@ -128,6 +131,34 @@ pub fn upright_clockwise(rotation: u32) -> u32 {
 }
 
 impl Lens {
+    /// The part of the sensor, about its center, that a stream shows, as
+    /// [`Lens::crop_maximum`] counts: all of it but in the mode for 60
+    /// frames a second.
+    pub fn sensor_area(&self, video_60: bool) -> Option<crate::backend::Rect> {
+        let full = self.crop_maximum?;
+        let (Some(mode), Some(still)) = (self.video_60.filter(|_| video_60), self.still) else {
+            return Some(full);
+        };
+        let side = |full: u32, mode: u32, still: u32| {
+            let share = (mode as f64 * self.video_60_binning() / still.max(1) as f64).min(1.0);
+            (full as f64 * share).round() as u32
+        };
+        let (width, height) = (
+            side(full.width, mode.size.width, still.width),
+            side(full.height, mode.size.height, still.height),
+        );
+        Some(crate::backend::Rect {
+            x: full.x + (full.width - width) as i32 / 2,
+            y: full.y + (full.height - height) as i32 / 2,
+            width,
+            height,
+        })
+    }
+
+    fn video_60_binning(&self) -> f64 {
+        self.video_60.map_or(1.0, |m| m.binning as f64)
+    }
+
     /// The coverage the preview is drawn with: its real one where it
     /// covers the lens's whole picture or the table asks for true framing;
     /// otherwise the whole picture, so the preview fills the view with no
@@ -204,6 +235,8 @@ struct LensEntry {
     preview: Option<[u32; 2]>,
     still: Option<[u32; 2]>,
     video: Option<[u32; 2]>,
+    /// See [`Lens::video_60`].
+    video_60: Option<SensorModeEntry>,
     /// Zoom limits relative to the lens's own view.
     min_zoom: Option<f64>,
     max_zoom: Option<f64>,
@@ -219,6 +252,18 @@ struct LensEntry {
     axis: Option<[f64; 2]>,
     #[serde(default)]
     true_framing: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SensorModeEntry {
+    size: [u32; 2],
+    #[serde(default = "one")]
+    binning: u32,
+}
+
+fn one() -> u32 {
+    1
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -289,6 +334,15 @@ impl TableSpec {
                     a.is_finite() && b.is_finite() && a > lo && b > lo && a <= 1.0 && b <= 1.0
                 })
             };
+            if e.video_60
+                .as_ref()
+                .is_some_and(|m| m.size.contains(&0) || m.binning == 0)
+            {
+                return Err(TableError::Invalid(format!(
+                    "{}: video_60 needs a size and a binning of at least 1",
+                    e.id
+                )));
+            }
             if !unit(e.coverage, 0.0) {
                 return Err(TableError::Invalid(format!(
                     "{}: coverage must be in (0, 1]",
@@ -475,6 +529,10 @@ impl TableSpec {
                     preview: e.preview.map(|[w, h]| Size::new(w, h)),
                     still: e.still.map(|[w, h]| Size::new(w, h)),
                     video: e.video.map(|[w, h]| Size::new(w, h)),
+                    video_60: e.video_60.as_ref().map(|m| crate::backend::SensorMode {
+                        size: Size::new(m.size[0], m.size[1]),
+                        binning: m.binning,
+                    }),
                     min_zoom: e.min_zoom.unwrap_or(1.0),
                     max_zoom: e.max_zoom,
                     autofocus: e.autofocus && cam.autofocus,
@@ -518,6 +576,7 @@ impl TableSpec {
                 preview: None,
                 still: None,
                 video: None,
+                video_60: None,
                 min_zoom: 1.0,
                 max_zoom: None,
                 autofocus: cam.autofocus,

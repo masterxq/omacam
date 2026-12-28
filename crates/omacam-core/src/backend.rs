@@ -325,6 +325,9 @@ pub struct StreamRequest {
     /// The preview feeds a video: ask for the camera's video stream (at
     /// `size`) rather than its viewfinder one.
     pub video: bool,
+    /// The sensor mode to read, about the sensor's center. None, or one the
+    /// camera refuses: the camera picks one for the size.
+    pub sensor: Option<SensorMode>,
     /// Set explicitly: libcamera's default of four full-size buffers once
     /// failed to allocate from CMA.
     pub buffers: u32,
@@ -336,6 +339,14 @@ pub struct StreamRequest {
     /// it at the processed frame's size ([`Frame::raw`]): a Night or HDR
     /// burst merges the raw frames.
     pub raw: bool,
+}
+
+/// A readout mode of the sensor: the size it sends, and how many pixels
+/// it bins into one along each side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SensorMode {
+    pub size: Size,
+    pub binning: u32,
 }
 
 /// Autofocus states, as libcamera reports them.

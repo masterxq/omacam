@@ -32,7 +32,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use libcamera::camera::ActiveCamera;
+use libcamera::camera::{ActiveCamera, SensorConfiguration};
 use libcamera::camera_manager::CameraManager;
 use libcamera::color_space::{ColorSpace, Range, YcbcrEncoding};
 use libcamera::control::{ControlEntry, ControlInfoMap, ControlList};
@@ -631,8 +631,13 @@ impl Worker {
         } else {
             StreamRole::ViewFinder
         };
+        // Without the sensor mode asked for where the camera refuses it.
+        let tries = plans.into_iter().flat_map(|plan| {
+            let sensor = req.sensor.map(|s| (plan, Some(s)));
+            sensor.into_iter().chain([(plan, None)])
+        });
         let mut chosen = None;
-        for plan in plans {
+        for (plan, sensor) in tries {
             let roles: &[StreamRole] = match plan {
                 Plan::Beside => &[StreamRole::ViewFinder, StreamRole::StillCapture],
                 Plan::Raw => &[main_role, StreamRole::Raw],
@@ -683,6 +688,13 @@ impl Worker {
                     Plan::Single => {}
                 }
             }
+            if let Some(s) = sensor {
+                let mut mode = SensorConfiguration::new();
+                mode.set_bit_depth(10);
+                mode.set_output_size(s.size.width, s.size.height);
+                mode.set_binning(s.binning, s.binning);
+                cfgs.set_sensor_configuration(mode);
+            }
             let status = cfgs.validate();
             tracing::info!(
                 generation,
@@ -690,6 +702,7 @@ impl Worker {
                 purpose = ?req.purpose,
                 ?plan,
                 video = req.video,
+                ?sensor,
                 asked = %size_wanted.map(|s| s.to_string()).unwrap_or_else(|| "default".into()),
                 buffers,
                 status = ?status,
@@ -697,7 +710,7 @@ impl Worker {
                 "configuration validated"
             );
             if status.is_invalid() {
-                if plan == Plan::Single {
+                if plan == Plan::Single && sensor.is_none() {
                     return Err(at("validate")(io::Error::from_raw_os_error(EINVAL)));
                 }
                 continue;

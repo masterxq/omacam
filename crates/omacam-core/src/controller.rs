@@ -645,12 +645,20 @@ impl Controller {
         buttons
     }
 
-    /// The streaming camera's mode allows 60 fps.
+    /// The streaming camera's mode allows 60 fps, or another one for it.
     fn can_60fps(&self) -> bool {
-        self.switch
-            .streaming()
-            .and_then(|(_, t)| self.frame_rates.get(&t.camera))
-            .is_some_and(|&(f, _)| f >= 59.0)
+        let Some((_, t)) = self.switch.streaming() else {
+            return false;
+        };
+        self.frame_rates.get(&t.camera).is_some_and(|&(f, _)| {
+            f >= 59.0 || !t.video_60 && self.fast_mode(self.table.lenses().get(t.lens)).is_some()
+        })
+    }
+
+    /// The sensor mode video at 60 frames a second takes on this lens.
+    fn fast_mode(&self, lens: Option<&crate::lens::Lens>) -> Option<crate::backend::SensorMode> {
+        lens.filter(|l| self.mode == Mode::Video && l.video.is_some())
+            .and_then(|l| l.video_60)
     }
 
     /// The frame durations to ask of a stream of `camera`, shortest and
@@ -664,7 +672,10 @@ impl Controller {
         // takes FrameDurationLimits); elsewhere the camera keeps its own.
         let &(max, min) = self.frame_rates.get(camera)?;
         if self.mode == Mode::Video {
-            let fast = purpose == Purpose::Preview && self.opts.video_fps >= 60 && max >= 59.0;
+            let other = self.table.lenses().iter().find(|l| l.id == camera);
+            let fast = purpose == Purpose::Preview
+                && self.opts.video_fps >= 60
+                && (max >= 59.0 || self.fast_mode(other).is_some());
             let d = if fast { 16_667 } else { 33_333 };
             return Some((d, d));
         }
@@ -759,6 +770,7 @@ impl Controller {
         target.camera = lens.id.clone();
         if purpose == Purpose::Preview {
             target.video = self.mode == Mode::Video && lens.video.is_some();
+            target.video_60 = self.opts.video_fps >= 60 && self.fast_mode(Some(lens)).is_some();
             // A photo from the running preview, where the camera can run
             // the still mode's stream beside it: no stop and start.
             let larger = match (lens.still, lens.preview) {
@@ -812,6 +824,7 @@ impl Controller {
                         still: lens.still.filter(|_| target.still_beside),
                         still_buffers: self.opts.still_buffers,
                         video: target.video,
+                        sensor: lens.video_60.filter(|_| target.video_60),
                         buffers: self.opts.preview_buffers,
                         fallbacks: Vec::new(),
                         raw: false,
@@ -824,6 +837,7 @@ impl Controller {
                             still: None,
                             still_buffers: 0,
                             video: false,
+                            sensor: None,
                             buffers: self.opts.still_buffers,
                             // The preview mode always fits: it just ran.
                             fallbacks: lens
@@ -1028,10 +1042,16 @@ impl Controller {
     }
 
     /// The video frame rate setting (30 or 60). Ignored while recording.
-    pub fn set_video_fps(&mut self, fps: u32) -> Vec<Output> {
+    /// Restarts the camera where the two read the sensor differently.
+    pub fn set_video_fps(&mut self, fps: u32, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
         if !self.recording && self.opts.video_fps != fps {
             self.opts.video_fps = fps;
+            let fast = self.side().map(|s| self.table.get(s.lens()));
+            if self.fast_mode(fast).is_some() && !self.suspended {
+                self.forget_tap();
+                self.request_preview(now, &mut out);
+            }
             self.push_frame_rate(&mut out);
         }
         out
@@ -1175,9 +1195,11 @@ impl Controller {
         self.exposure.tap(luma, &lens.caps);
         self.tap_point = Some((u, v));
         let settings = self.exposure.effective(&lens.caps);
+        let video_60 = self.switch.streaming().is_some_and(|(_, t)| t.video_60);
+        let area = lens.sensor_area(video_60);
         // Spot metering meters the AfWindows rectangle: send it even when
         // focus is manual.
-        let metering_window = match (settings.spot, lens.crop_maximum) {
+        let metering_window = match (settings.spot, area) {
             (true, Some(area)) => {
                 let (x, y) = focus::picture_to_frame(u, v, &t);
                 Some(focus::window(x, y, area))
@@ -1191,9 +1213,9 @@ impl Controller {
             && settings.lens.is_auto()
             && lens.autofocus
             && lens.af_windows
-            && lens.crop_maximum.is_some();
+            && area.is_some();
         if follow {
-            let area = lens.crop_maximum.expect("checked");
+            let area = area.expect("checked");
             let (x, y) = focus::picture_to_frame(u, v, &t);
             let window = focus::window(x, y, area);
             self.focus.follow(u, v, now);
@@ -1217,7 +1239,7 @@ impl Controller {
                 focus::Capability {
                     autofocus: lens.autofocus,
                     af_windows: lens.af_windows,
-                    area: lens.crop_maximum,
+                    area,
                 },
                 now,
             )
@@ -2793,14 +2815,90 @@ mirror = true
             duration(&c.set_mode(Mode::Video, now)),
             Some((16_667, 16_667))
         );
-        assert_eq!(duration(&c.set_video_fps(30)), Some((33_333, 33_333)));
-        assert_eq!(duration(&c.set_video_fps(60)), Some((16_667, 16_667)));
+        assert_eq!(duration(&c.set_video_fps(30, now)), Some((33_333, 33_333)));
+        assert_eq!(duration(&c.set_video_fps(60, now)), Some((16_667, 16_667)));
         // Back to photos: the 60 fps limit lifts, and dim scenes may
         // lengthen frames to the mode's longest (5 fps here).
         assert_eq!(
             duration(&c.set_mode(Mode::Photo, now)),
             Some((33_333, 200_000))
         );
+    }
+
+    #[test]
+    fn a_lens_with_a_sensor_mode_for_sixty_fps_restarts_in_it() {
+        let now = Instant::now();
+        let spec = TableSpec::parse(&SPEC.replacen(
+            "still = [4080, 3072]\n",
+            "still = [4080, 3072]\nvideo = [1920, 1080]\n\
+             video_60 = { size = [1530, 768], binning = 2 }\n",
+            1,
+        ))
+        .unwrap();
+        let mut cameras = cameras();
+        for cam in &mut cameras {
+            cam.crop_maximum = Some(crate::backend::Rect {
+                x: 0,
+                y: 0,
+                width: 4080,
+                height: 3072,
+            });
+        }
+        let mut c = Controller::new(&spec, &cameras, Options::default());
+        let g = open(&mut c, now);
+        assert!(!c.view().can_60fps, "photos don't");
+        let run = |c: &mut Controller, g: u64, fps: f64| {
+            let mut e = started(g, "main");
+            if let Event::Started { max_fps, .. } = &mut e {
+                *max_fps = Some(fps);
+            }
+            c.on_event(e, now);
+            c.on_event(frame(g, "main", 10_000), now);
+        };
+        let request = |out: &[Output]| {
+            commands(out)
+                .iter()
+                .find_map(|c| match c {
+                    Command::Start {
+                        generation,
+                        stream,
+                        controls,
+                        ..
+                    } => Some((*generation, stream.sensor, controls.frame_duration_us)),
+                    _ => None,
+                })
+                .expect("a start")
+        };
+        run(&mut c, g, 30.0);
+        let (g, sensor, _) = request(&c.set_mode(Mode::Video, now));
+        assert_eq!(sensor, None);
+        run(&mut c, g, 30.0);
+        assert!(c.view().can_60fps);
+        let (g, sensor, duration) = request(&c.set_video_fps(60, now));
+        let mode = crate::backend::SensorMode {
+            size: Size::new(1530, 768),
+            binning: 2,
+        };
+        assert_eq!((sensor, duration), (Some(mode), Some((16_667, 16_667))));
+        run(&mut c, g, 60.0);
+        assert!(c.view().can_60fps);
+        // Its picture is the middle of the sensor.
+        let lens = c.table().get(c.table().index_of("main").unwrap());
+        assert_eq!(
+            lens.sensor_area(true),
+            Some(crate::backend::Rect {
+                x: 510,
+                y: 768,
+                width: 3060,
+                height: 1536,
+            })
+        );
+        let (g, sensor, duration) = request(&c.set_video_fps(30, now));
+        assert_eq!((sensor, duration), (None, Some((33_333, 33_333))));
+        run(&mut c, g, 30.0);
+        let (g, _, _) = request(&c.set_video_fps(60, now));
+        run(&mut c, g, 60.0);
+        assert_eq!(request(&c.set_mode(Mode::Photo, now)).1, None);
     }
 
     #[test]

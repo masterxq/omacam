@@ -16,6 +16,9 @@
 #   sizes; the app uses what it gets.
 # video: 16:9 of the IMX519's binned mode over its whole width, and of the
 #   other two sensors, scaled by the ISP.
+# video_60: the IMX519's binned mode gives 30 frames a second. Its 1080p
+#   mode gives 60 and reads the middle 3840x2160 pixels, so the picture is
+#   1.2 times tighter. The other two sensors have no mode above 30.
 # zoom: the IMX376K's field of view relative to the IMX519's: 1.07, a
 #   little narrower, so it is the tele lens of the ladder. Measured on raw
 #   frames of both binned modes of the same scene (a few centimeters
@@ -51,6 +54,7 @@ zoom = 1.0
 preview = [1164, 874]
 still = [4656, 3496]
 video = [1920, 1080]
+video_60 = { size = [1920, 1080], binning = 2 }
 coverage = [1.0, 1.0]
 autofocus = true
 
