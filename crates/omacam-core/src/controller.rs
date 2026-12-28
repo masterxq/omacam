@@ -354,6 +354,8 @@ pub struct Controller {
     pro: bool,
     /// The highest frame rate each camera's current mode allows and its
     /// lowest where reported (from the stream's start), by camera id.
+    /// The shutter was pressed while a photo was being taken.
+    queued: bool,
     frame_rates: std::collections::HashMap<String, (f64, Option<f64>)>,
     /// The running stream's generation when it has a still stream beside
     /// its preview, and that stream's size.
@@ -422,6 +424,7 @@ impl Controller {
             recording: false,
             low_light: LowLight::default(),
             pro: false,
+            queued: false,
             frame_rates: std::collections::HashMap::new(),
             beside: None,
             no_beside: std::collections::HashSet::new(),
@@ -464,6 +467,7 @@ impl Controller {
         let mut out = Vec::new();
         self.capture.abort();
         self.abort_flash();
+        self.queued = false;
         self.focus.reset();
         self.retry_at = None;
         self.last_meta = None;
@@ -908,6 +912,7 @@ impl Controller {
         let mut out = Vec::new();
         self.suspended = true;
         self.recording = false;
+        self.queued = false;
         self.retry_at = None;
         self.capture.abort();
         self.abort_flash();
@@ -1033,6 +1038,7 @@ impl Controller {
         let mut out = Vec::new();
         if !self.recording && !self.busy() && self.mode != mode {
             self.mode = mode;
+            self.queued = false;
             // The stream restarts without the tapped window.
             self.forget_tap();
             self.request_preview(now, &mut out);
@@ -1450,18 +1456,19 @@ impl Controller {
         out
     }
 
+    /// Take a photo. While one is being taken, or the camera changes its
+    /// mode or the lens, one more is taken as soon as the preview is back.
     pub fn shutter(&mut self, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
-        if self.recording
-            || self.pre_flash.is_some()
-            || self.flash_measure.is_some()
-            || self.switch.streaming().is_none()
-            || self.switch.is_switching()
-            || self.side().is_none()
-        {
+        if self.recording || self.side().is_none() || self.suspended {
             return out;
         }
-        if self.light_out_photo {
+        if self.busy() || self.switch.is_switching() {
+            tracing::info!("shutter: one more photo after this");
+            self.queued = true;
+            return out;
+        }
+        if self.switch.streaming().is_none() {
             return out;
         }
         if !self.capture.is_busy() && self.camera_flash() && self.flash_fires() {
@@ -1739,6 +1746,7 @@ impl Controller {
         }
         self.background = !front;
         if self.background {
+            self.queued = false;
             if self.pre_flash.take().is_some() {
                 tracing::info!("flash: the app left the front; no flash photo");
             }
@@ -2062,6 +2070,7 @@ impl Controller {
                 self.run(actions, &mut out);
                 self.capture.abort();
                 self.abort_flash();
+                self.queued = false;
                 out.push(Output::Error(message));
                 if !self.suspended && self.switch.wanted().is_none() {
                     self.retry_at = Some(now + RETRY_AFTER);
@@ -2172,6 +2181,10 @@ impl Controller {
                         self.capture_step(step, now, out);
                         out.push(Output::Show(frame));
                     }
+                }
+                if self.queued && !self.busy() && !self.switch.is_switching() {
+                    self.queued = false;
+                    out.extend(self.shutter(now));
                 }
             }
             Purpose::Still => match self.capture.on_still_frame(&frame.meta, now) {
@@ -3422,6 +3435,45 @@ still = [2592, 1940]
         let out = c.on_event(frame(gp, "main", 10_000), now);
         assert!(matches!(out[0], Output::Show(_)));
         assert!(!c.view().capturing);
+    }
+
+    #[test]
+    fn a_press_during_a_photo_takes_one_more_after_it() {
+        let now = Instant::now();
+        let at = |i: u32| now + Duration::from_millis(200 * i as u64);
+        // Up to the first preview frame after the photo.
+        let photo = |c: &mut Controller, out: Vec<Output>, last: &dyn Fn(&mut Controller)| {
+            let (gs, _, purpose) = start_of(&out);
+            assert_eq!(purpose, Purpose::Still);
+            c.on_event(started(gs, "main"), now);
+            for i in 0..capture::FIXED_DISCARD {
+                c.on_event(frame(gs, "main", 10_000), at(i));
+            }
+            let out = c.on_event(frame(gs, "main", 10_000), at(capture::FIXED_DISCARD));
+            let (gp, _, _) = start_of(&out[1..]);
+            last(c);
+            c.on_event(started(gp, "main"), now);
+            c.on_event(frame(gp, "main", 10_000), now)
+        };
+
+        let mut c = Controller::new(&spec(), &cameras(), Options::default());
+        open(&mut c, now);
+        let out = c.shutter(now);
+        // However often: one more, here already on the way back.
+        let out = photo(&mut c, out, &|c| {
+            assert!(c.shutter(now).is_empty());
+            assert!(c.shutter(now).is_empty());
+        });
+        assert!(matches!(out[0], Output::Show(_)));
+        let out = photo(&mut c, out.into_iter().skip(1).collect(), &|_| ());
+        assert!(commands(&out).is_empty(), "and no third one");
+
+        // Out of the front it is forgotten.
+        let out = c.shutter(now);
+        c.shutter(now);
+        c.set_foreground(false);
+        let out = photo(&mut c, out, &|_| ());
+        assert!(commands(&out).is_empty());
     }
 
     #[test]
