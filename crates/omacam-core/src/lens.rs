@@ -792,6 +792,8 @@ mod tests {
             assert_eq!(spec.video_encoder(), None);
         }
         assert_eq!(TableSpec::lisbon().video_encoder(), Some("mtk-vcodec-enc"));
+        let enchilada = TableSpec::enchilada();
+        assert_eq!(enchilada.video_encoder(), Some("qcom-venus-encoder"));
         let none = TableSpec::parse("video_encoder = \"\"\n").unwrap();
         assert_eq!(none.video_encoder(), None);
     }

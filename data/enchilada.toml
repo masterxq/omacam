@@ -25,6 +25,8 @@
 # autofocus: true for both back cameras.
 # metering: center. The whole frame is metered with more weight on its
 #   center, as the calibration of the exposure of these cameras expects.
+# video_encoder: the SDM845's H.264 encoder (venus, a driver of the
+#   kernel's), more than 60 frames a second at 1080p.
 # rotation: left out, libcamera's Rotation property comes from the device
 #   tree.
 # flash: libcamera fires both flash LEDs (white and yellow) for a photo by
@@ -36,6 +38,7 @@
 device = "enchilada"
 max_zoom = 8.0
 metering = "center"
+video_encoder = "qcom-venus-encoder"
 
 [flash]
 torch = 36
