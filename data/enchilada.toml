@@ -27,12 +27,18 @@
 #   center, as the calibration of the exposure of these cameras expects.
 # rotation: left out, libcamera's Rotation property comes from the device
 #   tree.
-# flash: left out, the app looks for an LED whose name says flash or
-#   torch.
+# flash: libcamera fires both flash LEDs (white and yellow) for a photo by
+#   itself. The app lights one of them (whose name says flash) as the
+#   torch, at 36 of 255 steps up to 500 mA: about 70 mA, for a light that
+#   may stay on. Without the flash in libcamera (a kernel that doesn't
+#   link the LEDs to the cameras) a photo gets its full steady light.
 
 device = "enchilada"
 max_zoom = 8.0
 metering = "center"
+
+[flash]
+torch = 36
 
 [[lens]]
 role = "main"

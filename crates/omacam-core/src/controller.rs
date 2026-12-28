@@ -4,11 +4,13 @@
 use std::time::{Duration, Instant};
 
 use crate::backend::{Awb, Caps, ExposureSettings, Setting};
-use crate::backend::{CameraInfo, Command, Event, Frame, FrameMeta, Purpose, StreamRequest};
+use crate::backend::{
+    CameraInfo, Command, Event, FlashStep, Frame, FrameMeta, Purpose, StreamRequest,
+};
 use crate::capture::{self, CaptureController, Step};
 use crate::exposure;
 use crate::exposure_control::{self, Exposure};
-use crate::flash::{FlashMode, Light, PreFlash, PreFlashStep};
+use crate::flash::{FlashMeasure, FlashMeasureStep, FlashMode, Light, PreFlash, PreFlashStep};
 use crate::focus::{self, FocusController};
 use crate::framing;
 pub use crate::framing::Transform;
@@ -363,6 +365,8 @@ pub struct Controller {
     tap_point: Option<(f64, f64)>,
     /// The wait under the light before a flash photo.
     pre_flash: Option<PreFlash>,
+    /// The measurement before a photo with the camera's own flash.
+    flash_measure: Option<FlashMeasure>,
     /// The LED is lit for the photo being taken.
     flash_photo: bool,
     /// The photo under the light asked for a focus scan: continuous
@@ -423,6 +427,7 @@ impl Controller {
             no_beside: std::collections::HashSet::new(),
             tap_point: None,
             pre_flash: None,
+            flash_measure: None,
             flash_photo: false,
             flash_focus: false,
             light: Light::Off,
@@ -1427,6 +1432,7 @@ impl Controller {
         let mut out = Vec::new();
         if self.recording
             || self.pre_flash.is_some()
+            || self.flash_measure.is_some()
             || self.switch.streaming().is_none()
             || self.switch.is_switching()
             || self.side().is_none()
@@ -1434,6 +1440,11 @@ impl Controller {
             return out;
         }
         if self.light_out_photo {
+            return out;
+        }
+        if !self.capture.is_busy() && self.camera_flash() && self.flash_fires() {
+            self.light_out = None;
+            self.measure_flash(now, &mut out);
             return out;
         }
         if !self.capture.is_busy() && self.flash_fires() {
@@ -1476,6 +1487,76 @@ impl Controller {
         out
     }
 
+    /// The lens in use has a flash of its own.
+    fn camera_flash(&self) -> bool {
+        self.side()
+            .is_some_and(|s| self.table.get(s.lens()).caps.flash)
+    }
+
+    /// Have the camera measure the scene under its flash, and focus in the
+    /// light on a lens that focuses by itself.
+    fn measure_flash(&mut self, now: Instant, out: &mut Vec<Output>) {
+        let Some((generation, lens)) = self.preview_lens() else {
+            return;
+        };
+        let focuses = lens.autofocus && self.exposure.effective(&lens.caps).lens.is_auto();
+        tracing::info!(
+            mode = self.opts.flash_mode.name(),
+            focuses,
+            "flash: the camera measures the scene"
+        );
+        self.flash_measure = Some(FlashMeasure::new(now));
+        self.flash_focus = focuses;
+        out.push(Output::Backend(Command::SetControls {
+            generation,
+            controls: crate::backend::Controls {
+                flash: Some(FlashStep::Measure),
+                focus: focuses.then_some(crate::backend::FocusRequest { window: None }),
+                ..Default::default()
+            },
+        }));
+    }
+
+    /// The measurement goes on, or the photo is taken.
+    fn flash_measured(&mut self, step: FlashMeasureStep, now: Instant, out: &mut Vec<Output>) {
+        let Some(m) = &self.flash_measure else {
+            return;
+        };
+        if step == FlashMeasureStep::Wait {
+            return;
+        }
+        tracing::info!(
+            ms = m.elapsed(now).as_millis() as u64,
+            ready = step == FlashMeasureStep::Ready,
+            "flash: measured"
+        );
+        self.flash_measure = None;
+        if step == FlashMeasureStep::GaveUp {
+            self.cancel_measure(out);
+            self.begin_capture(now, out);
+            return;
+        }
+        let quick = self.side().is_some_and(|s| {
+            let l = self.table.get(s.lens());
+            l.still.is_none() || l.still == l.preview
+        });
+        let meta = self.last_meta.as_ref().map(|(_, m)| m);
+        let step = self.capture.begin_flash(quick, meta, now);
+        self.capture_step(step, now, out);
+    }
+
+    fn cancel_measure(&mut self, out: &mut Vec<Output>) {
+        if let Some((generation, _)) = self.switch.streaming() {
+            out.push(Output::Backend(Command::SetControls {
+                generation,
+                controls: crate::backend::Controls {
+                    flash: Some(FlashStep::Cancel),
+                    ..Default::default()
+                },
+            }));
+        }
+    }
+
     /// Start taking the photo: the capture mode the lens and its stream
     /// allow.
     fn begin_capture(&mut self, now: Instant, out: &mut Vec<Output>) {
@@ -1514,7 +1595,10 @@ impl Controller {
 
     /// Busy with a photo: taking it, or waiting under the flash's light.
     fn busy(&self) -> bool {
-        self.capture.is_busy() || self.pre_flash.is_some() || self.light_out_photo
+        self.capture.is_busy()
+            || self.pre_flash.is_some()
+            || self.flash_measure.is_some()
+            || self.light_out_photo
     }
 
     /// Whether the next photo lights the flash first: on, or auto in a
@@ -1526,6 +1610,11 @@ impl Controller {
         }
         match self.opts.flash_mode {
             FlashMode::On => true,
+            FlashMode::Auto if self.camera_flash() => self
+                .last_meta
+                .as_ref()
+                .and_then(|(_, m)| m.flash)
+                .is_some_and(|f| f.required),
             FlashMode::Auto => self
                 .table
                 .flash()
@@ -1558,6 +1647,7 @@ impl Controller {
     /// Forget a flash photo (the stream stopped or broke).
     fn abort_flash(&mut self) {
         self.pre_flash = None;
+        self.flash_measure = None;
         self.flash_focus = false;
         self.flash_photo = false;
         self.light_out = None;
@@ -1588,6 +1678,9 @@ impl Controller {
     fn sync_light(&mut self, out: &mut Vec<Output>) {
         if self.flash_photo && self.pre_flash.is_none() && !self.capture.is_busy() {
             self.flash_photo = false;
+            self.resume_after_flash_focus(out);
+        }
+        if self.flash_focus && !self.flash_photo && !self.busy() {
             self.resume_after_flash_focus(out);
         }
         let want = self.wanted_light();
@@ -1626,6 +1719,10 @@ impl Controller {
         if self.background {
             if self.pre_flash.take().is_some() {
                 tracing::info!("flash: the app left the front; no flash photo");
+            }
+            if self.flash_measure.take().is_some() {
+                tracing::info!("flash: the app left the front; no flash photo");
+                self.cancel_measure(&mut out);
             }
             self.flash_photo = false;
             self.light_out = None;
@@ -1692,6 +1789,7 @@ impl Controller {
                     target.controls.analog_gain = controls.analog_gain;
                     target.controls.color_gains = controls.color_gains;
                     target.controls.lens_position = controls.lens_position;
+                    target.controls.flash = controls.flash;
                     target.controls.af_continuous = false;
                     self.request(Some(target), now, out);
                 }
@@ -1699,6 +1797,17 @@ impl Controller {
             Step::Capture => {
                 if let Some((generation, _)) = self.switch.streaming() {
                     out.push(Output::Backend(Command::Capture { generation }));
+                }
+            }
+            Step::Fire => {
+                if let Some((generation, _)) = self.switch.streaming() {
+                    out.push(Output::Backend(Command::SetControls {
+                        generation,
+                        controls: crate::backend::Controls {
+                            flash: Some(FlashStep::Fire),
+                            ..Default::default()
+                        },
+                    }));
                 }
             }
             Step::Fail(msg) => {
@@ -1768,6 +1877,9 @@ impl Controller {
             let meta = self.last_meta.as_ref().map(|(_, m)| m.clone());
             let step = self.capture.tick(meta.as_ref(), now);
             self.capture_step(step, now, &mut out);
+        } else if let Some(m) = &self.flash_measure {
+            let step = m.tick(now);
+            self.flash_measured(step, now, &mut out);
         } else if let Some(p) = &self.pre_flash {
             if p.tick(now) != PreFlashStep::Wait {
                 tracing::info!(
@@ -1836,7 +1948,9 @@ impl Controller {
             flash: crate::flash::exif_flash(
                 self.opts.flash && lens.role != Role::Front,
                 self.opts.flash_mode,
-                self.flash_photo || self.light != Light::Off,
+                self.flash_photo
+                    || self.light != Light::Off
+                    || frame.meta.flash.is_some_and(|f| f.lit),
             ),
             lens,
             frame,
@@ -2024,6 +2138,10 @@ impl Controller {
                         self.pre_flash = None;
                         self.begin_capture(now, out);
                     }
+                }
+                if let Some(m) = &mut self.flash_measure {
+                    let step = m.on_frame(&frame.meta, now);
+                    self.flash_measured(step, now, out);
                 }
                 self.light_out_frame(&frame.meta, now, out);
                 match self.capture.on_preview_frame(&frame.meta, now) {
@@ -3206,6 +3324,90 @@ still = [2592, 1940]
         let out = c.on_event(frame(gp, "main", 10_000), now);
         assert!(matches!(out[0], Output::Show(_)));
         assert!(!c.view().capturing);
+    }
+
+    #[test]
+    fn a_camera_with_its_own_flash_measures_and_fires_it() {
+        let now = Instant::now();
+        let at = |ms: u64| now + Duration::from_millis(ms);
+        let mut cameras = cameras();
+        for cam in &mut cameras {
+            cam.caps.flash = true;
+        }
+        let with = |generation, measuring, required, lit| {
+            let mut e = frame(generation, "main", 10_000);
+            if let Event::Frame(f) = &mut e {
+                f.meta.flash = Some(crate::backend::FlashMeta {
+                    measuring,
+                    required,
+                    lit,
+                });
+            }
+            e
+        };
+        let flash_step = |out: &[Output]| {
+            commands(out).iter().find_map(|c| match c {
+                Command::SetControls { controls, .. } => controls.flash,
+                Command::Start { controls, .. } => controls.flash,
+                _ => None,
+            })
+        };
+        let opts = |flash_mode| Options {
+            flash: true,
+            flash_mode,
+            ..Options::default()
+        };
+
+        // Automatic: the camera says whether the scene needs it.
+        let mut c = Controller::new(&spec(), &cameras, opts(FlashMode::Auto));
+        let g = open(&mut c, now);
+        c.on_event(with(g, false, false, false), now);
+        assert_eq!(flash_step(&c.shutter(now)), None);
+
+        let mut c = Controller::new(&spec(), &cameras, opts(FlashMode::Auto));
+        let g = open(&mut c, now);
+        c.on_event(with(g, false, true, false), now);
+        let out = c.shutter(now);
+        assert_eq!(flash_step(&out), Some(FlashStep::Measure));
+        assert!(c.view().capturing);
+        assert!(c.shutter(now).is_empty(), "one photo at a time");
+        // The app leaves the LED to the camera.
+        assert_eq!(c.view().light, Light::Off);
+
+        c.on_event(with(g, false, true, false), at(30));
+        c.on_event(with(g, true, true, false), at(60));
+        let out = c.on_event(with(g, false, true, false), at(500));
+        let (gs, _, purpose) = start_of(&out);
+        assert_eq!(purpose, Purpose::Still);
+        assert_eq!(flash_step(&out), Some(FlashStep::Fire));
+        c.on_event(started(gs, "main"), at(600));
+        assert!(c.on_event(with(gs, false, true, false), at(700)).is_empty());
+        let out = c.on_event(with(gs, false, true, true), at(800));
+        match &out[0] {
+            Output::Picture(p) => assert_eq!(p.flash, 0x19),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(flash_step(&out), None, "the preview is without it");
+
+        // Out of the front the light goes out.
+        let mut c = Controller::new(&spec(), &cameras, opts(FlashMode::On));
+        let g = open(&mut c, now);
+        c.on_event(with(g, false, false, false), now);
+        c.shutter(now);
+        c.on_event(with(g, true, false, false), at(60));
+        let out = c.set_foreground(false);
+        assert_eq!(flash_step(&out), Some(FlashStep::Cancel));
+        assert!(!c.view().capturing);
+
+        // A measurement without an end: the photo without the flash.
+        let mut c = Controller::new(&spec(), &cameras, opts(FlashMode::On));
+        let g = open(&mut c, now);
+        c.on_event(with(g, false, false, false), now);
+        c.shutter(now);
+        c.on_event(with(g, true, false, false), at(60));
+        let out = c.tick(at(8000));
+        assert_eq!(flash_step(&out), Some(FlashStep::Cancel));
+        assert_eq!(start_of(&out[1..]).2, Purpose::Still);
     }
 
     #[test]

@@ -115,6 +115,9 @@ pub struct Caps {
     /// ColourGains [red, blue] range (with AwbEnable off): white balance by
     /// gains where there's no ColourTemperature.
     pub color_gains: Option<(f32, f32)>,
+    /// FlashMode and AePrecaptureTrigger: the camera measures the scene
+    /// under its flash and fires it for one frame ([`FlashStep`]).
+    pub flash: bool,
 }
 
 impl Caps {
@@ -373,6 +376,21 @@ pub struct Controls {
     /// Focus and metering over the whole picture again (AfMetering Auto):
     /// a tapped point is given up.
     pub whole_frame_af: bool,
+    /// What the camera's own flash does next ([`Caps::flash`]).
+    pub flash: Option<FlashStep>,
+}
+
+/// The steps of a photo with the camera's own flash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashStep {
+    /// Measure exposure and white balance under a little light, and focus
+    /// in it when the same controls ask for a focus scan.
+    Measure,
+    /// Give up measuring; the light goes out.
+    Cancel,
+    /// Fire for one frame, of this stream or the next one. The frame says
+    /// so ([`FlashMeta::lit`]).
+    Fire,
 }
 
 impl Controls {
@@ -405,6 +423,7 @@ impl Controls {
                     && newer.metering_window.is_none()
                     && newer.af_window.is_none()
                     && newer.focus.is_none()),
+            flash: newer.flash.or(self.flash),
         }
     }
 }
@@ -450,6 +469,19 @@ pub struct FrameMeta {
     pub af_state: Option<AfState>,
     pub lens_position: Option<f32>,
     pub ae_state: Option<AeState>,
+    /// From a camera with a flash of its own ([`Caps::flash`]).
+    pub flash: Option<FlashMeta>,
+}
+
+/// What a camera says about its own flash with each frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlashMeta {
+    /// The scene is being measured under the light.
+    pub measuring: bool,
+    /// The scene is dark enough for an automatic flash.
+    pub required: bool,
+    /// The flash lit this frame.
+    pub lit: bool,
 }
 
 /// Auto-exposure states, as libcamera reports them.

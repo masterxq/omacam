@@ -304,6 +304,7 @@ mod tests {
             center_weighted: false,
             af_pause: false,
             color_gains: None,
+            flash: false,
         }
     }
 
@@ -323,6 +324,7 @@ mod tests {
             center_weighted: false,
             af_pause: true,
             color_gains: Some((0.25, 4.0)),
+            flash: false,
         }
     }
 

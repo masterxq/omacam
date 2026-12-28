@@ -42,7 +42,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::backend::{AeState, AfState, Controls, FrameMeta};
+use crate::backend::{AeState, AfState, Controls, FlashStep, FrameMeta};
 
 /// Longest wait for autofocus to finish before taking the picture anyway:
 /// a contrast scan of the Moto G60s's main camera took 15-25 frames
@@ -74,6 +74,9 @@ pub const STILL_TIMEOUT: Duration = Duration::from_secs(6);
 /// with one of the next few requests, or later when the camera makes it
 /// from a series of frames (about 2 s on the main camera of the lisbon).
 pub const BESIDE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest wait for the frame the camera's own flash lights. Past it a frame
+/// without the flash is as good as any.
+pub const FLASH_WAIT: Duration = Duration::from_millis(2500);
 /// How close each color gain must be to the preview's.
 pub const GAINS_WITHIN: f64 = 0.10;
 /// Without the preview's gains to compare: how little they may change
@@ -151,6 +154,8 @@ pub enum Step {
     KeepBurst,
     /// Keep this frame and go back to the preview with these hints.
     KeepAndRestore(Controls),
+    /// Fire the camera's own flash on the running stream.
+    Fire,
     /// Drop this frame.
     Discard,
     /// Give up and go back to the preview.
@@ -166,6 +171,10 @@ pub enum Step {
 enum State {
     Idle,
     QuickWait,
+    /// Quick mode with the camera's own flash: waiting for the frame it lit.
+    QuickFlash {
+        deadline: Instant,
+    },
     WaitFocus {
         deadline: Instant,
     },
@@ -228,6 +237,8 @@ pub struct CaptureController {
     last_still: Option<StillReport>,
     /// The burst this capture takes, if it is one.
     burst: Option<BurstSpec>,
+    /// The camera's own flash fires for this photo.
+    flash: bool,
 }
 
 impl Default for CaptureController {
@@ -257,6 +268,7 @@ impl CaptureController {
             locked: Controls::default(),
             last_still: None,
             burst: None,
+            flash: false,
         }
     }
 
@@ -287,6 +299,30 @@ impl CaptureController {
         self.burst
     }
 
+    /// The shutter was pressed, for a photo with the camera's own flash (which
+    /// has measured the scene): one frame of the still mode, or of the
+    /// preview in quick mode, the one the flash lights.
+    pub fn begin_flash(&mut self, quick: bool, last: Option<&FrameMeta>, now: Instant) -> Step {
+        if self.is_busy() {
+            return Step::Nothing;
+        }
+        self.burst = None;
+        self.flash = true;
+        if quick {
+            self.state = State::QuickFlash {
+                deadline: now + FLASH_WAIT,
+            };
+            return Step::Fire;
+        }
+        match self.go_still(last, now) {
+            Step::StartStill(controls) => Step::StartStill(Controls {
+                flash: Some(FlashStep::Fire),
+                ..controls
+            }),
+            step => step,
+        }
+    }
+
     /// The shutter was pressed.
     pub fn begin(
         &mut self,
@@ -298,6 +334,7 @@ impl CaptureController {
         if self.is_busy() {
             return Step::Nothing;
         }
+        self.flash = false;
         self.burst = match mode {
             Mode::Burst(spec) => Some(spec),
             _ => None,
@@ -380,6 +417,14 @@ impl CaptureController {
                 self.state = State::Idle;
                 Step::Keep
             }
+            State::QuickFlash { deadline } => {
+                if lit(meta) || now >= deadline {
+                    self.state = State::Idle;
+                    Step::Keep
+                } else {
+                    Step::Nothing
+                }
+            }
             State::WaitFocus { deadline } => {
                 let done = matches!(meta.af_state, Some(AfState::Focused | AfState::Failed));
                 if done || now >= deadline {
@@ -433,7 +478,11 @@ impl CaptureController {
         let seen = *seen;
         let elapsed = now.saturating_duration_since(*first.get_or_insert(now));
         let previous = std::mem::replace(last_gains, meta.color_gains);
-        if seen <= MIN_DISCARD {
+        let flash = self.flash && lit(meta);
+        if self.flash && !flash && elapsed < FLASH_WAIT {
+            return Step::Discard;
+        }
+        if seen <= MIN_DISCARD && !flash {
             return Step::Discard;
         }
         let close = |a: [f32; 2], b: [f32; 2], within: f64| {
@@ -449,6 +498,7 @@ impl CaptureController {
             (None, _, _) => true,
         };
         let settled = match meta.ae_state {
+            _ if flash => true,
             // libcamera 4.10 says when its AE has converged (also when it
             // sits at a limit).
             Some(state) => state == AeState::Converged && color,
@@ -614,6 +664,11 @@ impl CaptureController {
     }
 }
 
+/// The camera's own flash lit this frame.
+fn lit(meta: &FrameMeta) -> bool {
+    meta.flash.is_some_and(|f| f.lit)
+}
+
 /// Beside mode can take the still now: autofocus isn't scanning (on a lens
 /// that focuses) and the exposure isn't searching (unless it has searched
 /// long enough, `exposure_late`), as far as the last preview frame says.
@@ -644,6 +699,60 @@ mod tests {
         assert!(c.is_busy());
         assert_eq!(c.on_preview_frame(&FrameMeta::default(), now), Step::Keep);
         assert!(!c.is_busy());
+    }
+
+    #[test]
+    fn a_flash_photo_keeps_the_frame_the_flash_lit() {
+        let now = Instant::now();
+        let frame = |lit| FrameMeta {
+            flash: Some(crate::backend::FlashMeta {
+                lit,
+                ..Default::default()
+            }),
+            ae_state: Some(AeState::Converged),
+            ..meta(10_000, 1.0, None)
+        };
+        let last = meta(40_000, 8.0, None);
+        let mut c = CaptureController::new();
+        match c.begin_flash(false, Some(&last), now) {
+            Step::StartStill(ctl) => assert_eq!(ctl.flash, Some(FlashStep::Fire)),
+            other => panic!("{other:?}"),
+        }
+        // Converged frames without the flash don't count, the lit one does
+        // at once; the preview comes back as it was, without the flash.
+        for ms in [0, 100, 200, 300] {
+            let t = now + Duration::from_millis(ms);
+            assert_eq!(c.on_still_frame(&frame(false), t), Step::Discard);
+        }
+        match c.on_still_frame(&frame(true), now + Duration::from_millis(400)) {
+            Step::KeepAndRestore(ctl) => {
+                assert_eq!((ctl.exposure_us, ctl.flash), (Some(40_000), None));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // The flash failed: a frame without it.
+        let mut c = CaptureController::new();
+        c.begin_flash(false, Some(&last), now);
+        c.on_still_frame(&frame(false), now);
+        assert!(matches!(
+            c.on_still_frame(&frame(false), now + FLASH_WAIT),
+            Step::Discard | Step::KeepAndRestore(_)
+        ));
+        assert!(matches!(
+            c.on_still_frame(&frame(false), now + SETTLE_MAX),
+            Step::KeepAndRestore(_)
+        ));
+
+        // On the running preview.
+        let mut c = CaptureController::new();
+        assert_eq!(c.begin_flash(true, Some(&last), now), Step::Fire);
+        assert_eq!(c.on_preview_frame(&frame(false), now), Step::Nothing);
+        assert_eq!(c.on_preview_frame(&frame(true), now), Step::Keep);
+        assert!(!c.is_busy());
+        // The next photo is one without.
+        assert_eq!(c.begin(Mode::Quick, false, None, now), Step::Nothing);
+        assert_eq!(c.on_preview_frame(&frame(false), now), Step::Keep);
     }
 
     fn converged(exposure: i32, gains: Option<[f32; 2]>, state: AeState) -> FrameMeta {

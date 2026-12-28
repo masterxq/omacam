@@ -48,8 +48,9 @@ use libcamera::{controls, properties};
 
 use omacam_core::backend::{
     AeState, AfState, Awb, AwbPreset, Backend, CameraInfo, Caps, Command, Controls, Event,
-    EventSink, ExposureSettings, Frame, FrameData, FrameMeta, IspMeta, Location, PixelLayout,
-    Purpose, RawFrame, Rect, ReleaseToken, Setting, Size, StreamRequest, YuvColor,
+    EventSink, ExposureSettings, FlashMeta, FlashStep, Frame, FrameData, FrameMeta, IspMeta,
+    Location, PixelLayout, Purpose, RawFrame, Rect, ReleaseToken, Setting, Size, StreamRequest,
+    YuvColor,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -199,6 +200,7 @@ struct Active {
     /// The camera takes AwbMode (the simple pipeline doesn't, and logs an
     /// error for each request that sets it).
     awb_modes: bool,
+    flash: Option<FlashIds>,
     /// Completed requests lent to the UI (dmabuf mode), by cookie.
     lent: HashMap<u64, Request>,
     /// Requests that couldn't be queued.
@@ -883,12 +885,14 @@ impl Worker {
             .controls()
             .find(<controls::AwbMode as ControlEntry>::ID)
             .is_ok();
+        let flash = flash_ids(cam.controls());
         let mut start_controls = ControlList::from_info_map(cam.controls()).unwrap_or_default();
         set_controls(
             &mut start_controls,
             controls,
             self.opts.exposure_hints,
             awb_modes,
+            flash.as_ref(),
         );
         cam.start(Some(&start_controls)).map_err(at("start"))?;
 
@@ -909,6 +913,7 @@ impl Worker {
                 || req.purpose == Purpose::Still
                 || layout.yuv().is_some(),
             awb_modes,
+            flash,
             lent: HashMap::new(),
             idle: Vec::new(),
             pending_controls: None,
@@ -978,7 +983,7 @@ impl Worker {
             }
         }
         if let Some(c) = a.pending_controls.take() {
-            set_controls(req.controls_mut(), &c, hints, a.awb_modes);
+            set_controls(req.controls_mut(), &c, hints, a.awb_modes, a.flash.as_ref());
         }
         if let Err((req, e)) = a.cam.queue_request(req) {
             tracing::warn!(error = %e, "requeue failed");
@@ -993,7 +998,8 @@ impl Worker {
         if req.status() != RequestStatus::Complete {
             return; // canceled by a stop
         }
-        let meta = frame_meta(&req);
+        let mut meta = frame_meta(&req);
+        meta.flash = a.flash.as_ref().map(|f| f.meta(req.metadata()));
         // A still's buffer: copied out after the preview went on.
         let still = a
             .still
@@ -1277,6 +1283,68 @@ fn caps(map: &ControlInfoMap) -> Caps {
         af_pause: has(<controls::AfPause as ControlEntry>::ID),
         color_gains: color_gains_range(map)
             .filter(|_| has(<controls::AwbEnable as ControlEntry>::ID)),
+        flash: flash_ids(map).is_some(),
+    }
+}
+
+/// The controls of a camera with a flash of its own. libcamera-rs doesn't
+/// know all of them, and draft controls have no stable number: they are
+/// found by name.
+#[derive(Debug, Clone, Copy)]
+struct FlashIds {
+    mode: u32,
+    trigger: u32,
+    required: u32,
+}
+
+/// Values of FlashMode and AePrecaptureTrigger.
+const FLASH_FIRE: i32 = 1;
+const PRECAPTURE_START: i32 = 1;
+const PRECAPTURE_CANCEL: i32 = 2;
+
+fn flash_ids(map: &ControlInfoMap) -> Option<FlashIds> {
+    let list = ControlList::from_info_map(map)?;
+    let ids = list.id_map()?;
+    let find = |name: &str| {
+        ids.iter()?
+            .find(|(_, id)| id.name() == name)
+            .map(|(number, _)| number)
+    };
+    let ids = FlashIds {
+        mode: find("FlashMode")?,
+        trigger: find("AePrecaptureTrigger")?,
+        required: find("FlashRequired")?,
+    };
+    (map.find(ids.mode).is_ok() && map.find(ids.trigger).is_ok()).then_some(ids)
+}
+
+impl FlashIds {
+    fn set(&self, list: &mut ControlList, step: FlashStep) {
+        let (id, value) = match step {
+            FlashStep::Measure => (self.trigger, PRECAPTURE_START),
+            FlashStep::Cancel => (self.trigger, PRECAPTURE_CANCEL),
+            FlashStep::Fire => (self.mode, FLASH_FIRE),
+        };
+        let _ = list.set_raw(id, ControlValue::from(value));
+    }
+
+    fn meta(&self, metadata: &ControlList) -> FlashMeta {
+        let mut meta = FlashMeta::default();
+        for (id, value) in metadata {
+            match value {
+                ControlValue::Int32(v) if id == self.mode => {
+                    meta.lit = v.first() == Some(&FLASH_FIRE);
+                }
+                ControlValue::Int32(v) if id == self.trigger => {
+                    meta.measuring = v.first() == Some(&PRECAPTURE_START);
+                }
+                ControlValue::Bool(v) if id == self.required => {
+                    meta.required = v.first() == Some(&true);
+                }
+                _ => {}
+            }
+        }
+        meta
     }
 }
 
@@ -1371,7 +1439,16 @@ fn set_window(list: &mut ControlList, w: &Rect) {
 
 /// Put `c` on a control list. A control the camera doesn't have fails to
 /// set; that's fine.
-fn set_controls(list: &mut ControlList, c: &Controls, exposure_hints: bool, awb_modes: bool) {
+fn set_controls(
+    list: &mut ControlList,
+    c: &Controls,
+    exposure_hints: bool,
+    awb_modes: bool,
+    flash: Option<&FlashIds>,
+) {
+    if let (Some(ids), Some(step)) = (flash, c.flash) {
+        ids.set(list, step);
+    }
     if c.af_continuous {
         let _ = list.set(controls::AfMode::Continuous);
     }
@@ -1478,6 +1555,7 @@ fn frame_meta(req: &Request) -> FrameMeta {
             controls::AeState::Searching => AeState::Searching,
             controls::AeState::Converged => AeState::Converged,
         }),
+        flash: None,
     }
 }
 
