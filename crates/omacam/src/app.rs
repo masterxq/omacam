@@ -2990,6 +2990,9 @@ impl App {
         };
         match omacam_record::Recorder::start(config) {
             Ok(recorder) => {
+                if recorder.config().audio == omacam_record::Audio::None {
+                    self.error("No microphone: recording without sound");
+                }
                 let tap = recorder.tap();
                 tap.set_view(lens.view);
                 *self.rec_tap.lock().unwrap() = Some(RecLink {
