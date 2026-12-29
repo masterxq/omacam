@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "omacam"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "omacam-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "omacam-fake"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "omacam-core",
  "tracing",
@@ -1102,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "omacam-libcamera"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "libcamera",
  "libcamera-sys",
@@ -1112,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "omacam-merge"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "rayon",
  "thiserror 2.0.21",
@@ -1120,7 +1120,7 @@ dependencies = [
 
 [[package]]
 name = "omacam-record"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "gstreamer",
  "gstreamer-app",
