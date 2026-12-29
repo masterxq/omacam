@@ -198,6 +198,10 @@ struct TableFile {
     /// Preview buffers while a still stream runs beside the preview (see
     /// [`TableSpec::beside_buffers`]).
     beside_buffers: Option<u32>,
+    /// The viewfinder shows the camera's own buffers (see
+    /// [`TableSpec::lend_buffers`]).
+    #[serde(default)]
+    lend_buffers: bool,
     /// Longest wait of a photo for the autofocus (see
     /// [`TableSpec::focus_wait`]).
     focus_wait_ms: Option<u32>,
@@ -299,6 +303,7 @@ pub struct TableSpec {
     max_zoom: f64,
     bursts: bool,
     beside_buffers: Option<u32>,
+    lend_buffers: bool,
     focus_wait: Duration,
     metering: Metering,
     exif_orientation: bool,
@@ -418,6 +423,7 @@ impl TableSpec {
             max_zoom,
             bursts: file.bursts.unwrap_or(true),
             beside_buffers: file.beside_buffers,
+            lend_buffers: file.lend_buffers,
             focus_wait: file
                 .focus_wait_ms
                 .map_or(FOCUS_WAIT, |ms| Duration::from_millis(ms.into())),
@@ -475,6 +481,7 @@ impl TableSpec {
             max_zoom: DEFAULT_MAX_ZOOM,
             bursts: true,
             beside_buffers: None,
+            lend_buffers: false,
             focus_wait: FOCUS_WAIT,
             metering: Metering::default(),
             exif_orientation: false,
@@ -501,6 +508,13 @@ impl TableSpec {
     /// app's usual number when left out.
     pub fn beside_buffers(&self) -> Option<u32> {
         self.beside_buffers
+    }
+
+    /// The viewfinder shows NV12 photo previews from the camera's own
+    /// buffers instead of uploading the copies: for a GPU that imports them.
+    /// The copies stay, for the measurements and as the way back.
+    pub fn lend_buffers(&self) -> bool {
+        self.lend_buffers
     }
 
     /// The longest a photo waits for a scan of the autofocus: a camera whose
@@ -640,6 +654,7 @@ impl TableSpec {
             max_zoom: self.max_zoom,
             bursts: self.bursts,
             beside_buffers: self.beside_buffers,
+            lend_buffers: self.lend_buffers,
             focus_wait: self.focus_wait,
             flash: self.flash.clone(),
         }
@@ -653,6 +668,7 @@ pub struct LensTable {
     max_zoom: f64,
     bursts: bool,
     beside_buffers: Option<u32>,
+    lend_buffers: bool,
     focus_wait: Duration,
     flash: FlashSpec,
 }
@@ -721,6 +737,12 @@ impl LensTable {
     /// ([`TableSpec::beside_buffers`]).
     pub fn beside_buffers(&self) -> Option<u32> {
         self.beside_buffers
+    }
+
+    /// Whether the viewfinder shows the camera's own buffers
+    /// ([`TableSpec::lend_buffers`]).
+    pub fn lend_buffers(&self) -> bool {
+        self.lend_buffers
     }
 
     /// How long a photo waits for the autofocus ([`TableSpec::focus_wait`]).
@@ -915,6 +937,7 @@ mod tests {
         assert_eq!(of("beside_buffers = 12\n"), Some(12));
         assert!(TableSpec::parse("beside_buffers = 0\n").is_err());
         assert_eq!(TableSpec::lisbon().beside_buffers(), None);
+        assert!(!TableSpec::lisbon().lend_buffers());
     }
 
     #[test]

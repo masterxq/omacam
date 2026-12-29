@@ -312,6 +312,13 @@ Two paths, `--display`:
   26.2.4-1.2; it becomes the default once the panthor export fix is in the
   released Mesa package.
 
+YUV frames are copied in either case, as the recorder and the measurements
+read the pixels. A lens table with `lend_buffers` has the photo preview's NV12
+buffers lent beside the copies: the viewfinder shows the buffer through a
+`GdkDmabufTexture` with the frame's color state, and the copy is not uploaded.
+At most four buffers are out at once; a frame beyond that, or a GPU that refuses
+the import, falls back to the copy.
+
 ## Video (§3.9)
 
 ### What the hardware and the system offer (2026-10-14)

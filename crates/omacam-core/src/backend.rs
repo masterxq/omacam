@@ -331,6 +331,8 @@ pub struct StreamRequest {
     /// Set explicitly: libcamera's default of four full-size buffers once
     /// failed to allocate from CMA.
     pub buffers: u32,
+    /// Lend the camera's own buffers with the copies ([`Frame::lent`]).
+    pub lend: bool,
     /// Smaller sizes to settle for, in order, when `size` can't start (for
     /// a still, usually lack of camera memory). The backend says so with an
     /// [`Event::Notice`].
@@ -553,6 +555,17 @@ pub enum FrameData {
     },
 }
 
+/// The camera's own buffer of a frame that is in memory too: the screen
+/// shows it without uploading the copy. The fd is valid for as long as the
+/// token lives and must not be closed.
+#[derive(Debug)]
+pub struct LentBuffer {
+    pub fd: RawFd,
+    /// Where each plane of the frame's layout starts.
+    pub offsets: Vec<u32>,
+    pub release: ReleaseToken,
+}
+
 /// One processed frame.
 #[derive(Debug)]
 pub struct Frame {
@@ -562,6 +575,9 @@ pub struct Frame {
     pub stride: u32,
     pub layout: PixelLayout,
     pub data: FrameData,
+    /// The buffer `data` was copied from, where the stream was asked for it
+    /// ([`StreamRequest::lend`]).
+    pub lent: Option<LentBuffer>,
     pub meta: FrameMeta,
     /// The raw picture the frame was processed from, when the stream asked
     /// for it ([`StreamRequest::raw`]).

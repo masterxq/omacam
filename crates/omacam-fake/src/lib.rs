@@ -605,6 +605,7 @@ fn step(s: &mut Stream, sink: &EventSink, opts: &Options, faults: &Mutex<Faults>
             })
         }),
         still: false,
+        lent: None,
     }));
     s.sequence += 1;
     s.next_frame += opts.frame_interval;

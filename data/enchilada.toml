@@ -16,6 +16,8 @@
 #   adjust the sizes; the app uses what it gets.
 # beside_buffers: the preview goes on while the ISP works on a photo's raw
 #   images; 12 frames are 400 ms.
+# lend_buffers: the Adreno shows the ISP's NV12 frames from their own
+#   buffers. Uploading each frame took a third of a CPU core.
 # focus_wait_ms: the first scan after the start of the camera takes about
 #   2.2 s, as it waits for a steady exposure. A photo comes as soon as the
 #   scan is done.
@@ -55,6 +57,7 @@ device = "enchilada"
 max_zoom = 8.0
 metering = "center"
 beside_buffers = 12
+lend_buffers = true
 focus_wait_ms = 2500
 exif_orientation = true
 jpeg_encoder = "qcom-jpeg-enc"

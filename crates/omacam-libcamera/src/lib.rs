@@ -27,6 +27,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::os::fd::RawFd;
 use std::ptr::NonNull;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -49,8 +50,8 @@ use libcamera::{controls, properties};
 use omacam_core::backend::{
     AeState, AfState, Awb, AwbPreset, Backend, CameraInfo, Caps, Command, Controls, Event,
     EventSink, ExposureSettings, FlashMeta, FlashStep, Frame, FrameData, FrameMeta, IspMeta,
-    Location, PixelLayout, Purpose, RawFrame, Rect, ReleaseToken, Setting, Size, StreamRequest,
-    YuvColor,
+    LentBuffer, Location, PixelLayout, Purpose, RawFrame, Rect, ReleaseToken, Setting, Size,
+    StreamRequest, YuvColor,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -101,6 +102,10 @@ impl StartError {
 const POLL_CAMERAS: Duration = Duration::from_secs(2);
 /// How long a stop waits for the UI to give back lent buffers.
 const LENT_WAIT: Duration = Duration::from_millis(300);
+/// The most buffers lent beside their copies at once: the one waiting for
+/// the UI, the one on screen and the two the renderer may still read. More
+/// frames go out as copies alone, so the camera never runs out of buffers.
+const MAX_LENT: usize = 4;
 
 enum Msg {
     Cmd(Command),
@@ -207,8 +212,10 @@ struct Active {
     /// error for each request that sets it).
     awb_modes: bool,
     flash: Option<FlashIds>,
-    /// Completed requests lent to the UI (dmabuf mode), by cookie.
+    /// Completed requests lent to the UI, by cookie.
     lent: HashMap<u64, Request>,
+    /// Lend the buffers of copied NV12 frames too.
+    lend: bool,
     /// Requests that couldn't be queued.
     idle: Vec<Request>,
     /// Controls to put on the next queued request.
@@ -958,6 +965,7 @@ impl Worker {
             awb_modes,
             flash,
             lent: HashMap::new(),
+            lend: req.lend && matches!(layout, PixelLayout::Nv12(_)),
             idle: Vec::new(),
             pending_controls: None,
             max_fps,
@@ -1098,9 +1106,29 @@ impl Worker {
                         isp: isp_meta(&req, a.sensor_model.clone()),
                     }))
                 });
+                let mut lent = None;
                 let data = if a.copy {
                     let copy = copy_frame(&a.buffers[i].data(), layout, stride, size.height);
-                    self.requeue(req);
+                    // A request with a still goes back at once, so that the
+                    // still's buffer is free for the next one.
+                    let planes =
+                        (a.lend && copy.is_some() && still.is_none() && a.lent.len() < MAX_LENT)
+                            .then(|| nv12_planes(&a.buffers[i], stride, size.height))
+                            .flatten();
+                    if let Some((fd, offsets)) = planes {
+                        let cookie = req.cookie();
+                        let me = self.me.clone();
+                        lent = Some(LentBuffer {
+                            fd,
+                            offsets,
+                            release: ReleaseToken::new(move || {
+                                let _ = me.send(Msg::Release { generation, cookie });
+                            }),
+                        });
+                        a.lent.insert(cookie, req);
+                    } else {
+                        self.requeue(req);
+                    }
                     copy.map(FrameData::Memory)
                 } else {
                     let plane = {
@@ -1137,6 +1165,7 @@ impl Worker {
                         stride,
                         layout,
                         data,
+                        lent,
                         meta: meta.clone(),
                         raw,
                         still: false,
@@ -1172,6 +1201,7 @@ impl Worker {
                 stride,
                 layout,
                 data: FrameData::Memory(data),
+                lent: None,
                 meta,
                 raw: None,
                 still: true,
@@ -1227,6 +1257,7 @@ impl Worker {
             stride: a.stride,
             layout: a.layout,
             data: FrameData::Memory(data),
+            lent: None,
             meta: FrameMeta {
                 timestamp_ns: done.timestamp(),
                 ..meta.clone()
@@ -1318,6 +1349,19 @@ fn beside_usable(cfgs: &libcamera::camera::CameraConfiguration) -> bool {
     layout_of(p.get_pixel_format(), None).is_some()
         && layout_of(s.get_pixel_format(), None).is_some()
         && pixels(s.get_size()) > pixels(p.get_size())
+}
+
+/// The fd of an NV12 buffer and where its two planes start, when both are in
+/// one dmabuf.
+fn nv12_planes(fb: &MappedBuffer, stride: u32, height: u32) -> Option<(RawFd, Vec<u32>)> {
+    let planes = fb.planes();
+    let y = planes.get(0)?;
+    let start = y.offset().unwrap_or(0) as u32;
+    match planes.get(1) {
+        Some(uv) if uv.fd() == y.fd() => Some((y.fd(), vec![start, uv.offset()? as u32])),
+        Some(_) => None,
+        None => Some((y.fd(), vec![start, start + stride * height])),
+    }
 }
 
 /// One frame copied out of its buffer's planes into one piece: the plane

@@ -875,6 +875,7 @@ impl Controller {
                             .beside_buffers()
                             .filter(|_| target.still_beside)
                             .unwrap_or(self.opts.preview_buffers),
+                        lend: self.table.lend_buffers() && !target.video,
                         fallbacks: Vec::new(),
                         raw: false,
                     },
@@ -888,6 +889,7 @@ impl Controller {
                             video: false,
                             sensor: None,
                             buffers: self.opts.still_buffers,
+                            lend: false,
                             // The preview mode always fits: it just ran.
                             fallbacks: lens
                                 .preview
@@ -2482,6 +2484,7 @@ mirror = true
             },
             raw: None,
             still: false,
+            lent: None,
         })
     }
 
