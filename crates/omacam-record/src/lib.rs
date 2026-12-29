@@ -349,6 +349,25 @@ fn try_hardware(node: &str, width: u32, height: u32) -> Result<()> {
     result
 }
 
+/// Convert and scale (bilinear) for the hardware encoder, which takes NV12.
+/// NV12 at the size of the file passes through untouched. GStreamer converts
+/// YUY2 to I420 and I420 to NV12, and scales NV12, each with code of its own;
+/// in one step, or scaling I420, it goes through its generic converter, at two
+/// to three times the CPU time. The colorimetry is fixed because the encoder
+/// element prefers BT.709, which would turn every pixel.
+fn hardware_scale(input: InputFormat, width: u32, height: u32) -> String {
+    let col = format!("colorimetry=(string)\"{}\"", input.encoder_colorimetry());
+    let first = match input {
+        InputFormat::Nv12(_) => String::new(),
+        _ => format!("videoconvert ! video/x-raw,format=I420,{col} ! "),
+    };
+    format!(
+        "{first}videoconvert ! video/x-raw,format=NV12,{col} \
+         ! videoscale add-borders=false \
+         ! video/x-raw,format=NV12,width={width},height={height},pixel-aspect-ratio=1/1,{col}"
+    )
+}
+
 /// Where the sound comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Audio {
@@ -708,24 +727,9 @@ impl Recorder {
                  ! queue name=aq {big} ! mux."
             ),
         };
-        // The scaler's bilinear by default. The hardware encoder takes NV12:
-        // GStreamer converts YUY2 to I420 and I420 to NV12, and scales NV12,
-        // each with code of its own; in one step, or scaling I420, it goes
-        // through its generic converter, at two to three times the CPU time.
-        // The colorimetry is fixed because the encoder element prefers
-        // BT.709, which would turn every pixel.
         let (ow, oh) = (c.out_width, c.out_height);
         let scale = if c.codec.hardware() {
-            let col = format!(
-                "colorimetry=(string)\"{}\"",
-                c.input.format.encoder_colorimetry()
-            );
-            format!(
-                "videoconvert ! video/x-raw,format=I420,{col} \
-                 ! videoconvert ! video/x-raw,format=NV12,{col} \
-                 ! videoscale add-borders=false \
-                 ! video/x-raw,format=NV12,width={ow},height={oh},pixel-aspect-ratio=1/1,{col}"
-            )
+            hardware_scale(c.input.format, ow, oh)
         } else {
             format!(
                 "videoconvertscale add-borders=false n-threads=4 \
@@ -1410,6 +1414,50 @@ mod tests {
         // RGB stays RGB; the converter gives it the encoder's colors.
         i.format = InputFormat::Bgrx;
         assert_eq!(fields(&i, hw), (None, rate));
+    }
+
+    #[test]
+    fn nv12_reaches_the_hardware_encoder_untouched() {
+        gst::init().unwrap();
+        // The same memory behind the converters, or a copy?
+        let same = |format, stride: u32, width, height| {
+            let i = Input {
+                format,
+                stride,
+                ..input(1920, 1080)
+            };
+            let desc = format!(
+                "appsrc name=in format=time ! {} ! appsink name=out sync=false",
+                hardware_scale(format, width, height)
+            );
+            let p = gst::parse::launch(&desc)
+                .unwrap()
+                .downcast::<gst::Pipeline>()
+                .unwrap();
+            let src = p.by_name("in").unwrap();
+            let src = src.downcast::<gst_app::AppSrc>().unwrap();
+            let sink = p.by_name("out").unwrap();
+            let sink = sink.downcast::<gst_app::AppSink>().unwrap();
+            src.set_caps(Some(&i.caps_for(Codec::V4l2H264, 30)));
+            p.set_state(gst::State::Playing).unwrap();
+            let frame = vec![100u8; stride as usize * 1080 * 3 / 2];
+            let at = frame.as_ptr();
+            let mut buffer = gst::Buffer::from_slice(frame);
+            buffer.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
+            src.push_buffer(buffer).unwrap();
+            let sample = sink
+                .try_pull_sample(gst::ClockTime::from_seconds(5))
+                .expect("a frame");
+            let same = sample.buffer().unwrap().map_readable().unwrap().as_ptr() == at;
+            p.set_state(gst::State::Null).unwrap();
+            same
+        };
+        for (bt709, limited) in [(false, false), (false, true), (true, false), (true, true)] {
+            let nv12 = InputFormat::Nv12(Yuv { bt709, limited });
+            assert!(same(nv12, 1920, 1920, 1080));
+            assert!(!same(nv12, 1920, 1280, 720));
+        }
+        assert!(!same(InputFormat::Yuy2(Yuv::default()), 3840, 1920, 1080));
     }
 
     #[test]
