@@ -1,3 +1,10 @@
+omacam (0.3.5) UNRELEASED; urgency=medium
+
+  * Keep the preview going while a photo is made.
+  * Encode photos with the JPEG encoder of the SDM845.
+
+ -- masterxq <masterxq@users.noreply.github.com>  Tue, 29 Dec 2026 14:10:00 +0100
+
 omacam (0.3.4) UNRELEASED; urgency=medium
 
   * Start a camera that gives no pictures again, once, then say so.
