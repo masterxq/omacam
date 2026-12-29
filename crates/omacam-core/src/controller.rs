@@ -3549,13 +3549,23 @@ still = [2592, 1940]
         assert_eq!(flash_step(&out), Some(FlashStep::Cancel));
         assert!(!c.view().capturing);
 
-        // A measurement without an end: the photo without the flash.
+        // A measurement without an end: the flash fires all the same.
         let mut c = Controller::new(&spec(), &cameras, opts(FlashMode::On));
         let g = open(&mut c, now);
         c.on_event(with(g, false, false, false), now);
         c.shutter(now);
         c.on_event(with(g, true, false, false), at(60));
+        assert!(c.tick(at(6000)).is_empty());
         let out = c.tick(at(8000));
+        assert_eq!(flash_step(&out), Some(FlashStep::Fire));
+        assert_eq!(start_of(&out).2, Purpose::Still);
+
+        // One that never began: the photo without it.
+        let mut c = Controller::new(&spec(), &cameras, opts(FlashMode::On));
+        let g = open(&mut c, now);
+        c.on_event(with(g, false, false, false), now);
+        c.shutter(now);
+        let out = c.tick(at(1600));
         assert_eq!(flash_step(&out), Some(FlashStep::Cancel));
         assert_eq!(start_of(&out[1..]).2, Purpose::Still);
     }

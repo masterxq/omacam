@@ -203,7 +203,8 @@ impl FlashSpec {
 }
 
 /// The longest measurement of a camera with a flash of its own: a focus
-/// scan in the dark takes the most of it, at the lowest frame rates.
+/// scan in the dark takes the most of it, at the lowest frame rates. The
+/// flash fires after that all the same, the camera keeps what it measured.
 pub const FLASH_MEASURE_MAX: Duration = Duration::from_millis(7000);
 /// A measurement that hasn't begun by then won't.
 pub const FLASH_MEASURE_SEEN: Duration = Duration::from_millis(1500);
@@ -221,7 +222,7 @@ pub enum FlashMeasureStep {
     Wait,
     /// The camera is ready to fire.
     Ready,
-    /// It takes too long, or never began: the photo without the flash.
+    /// It never began: the photo without the flash.
     GaveUp,
 }
 
@@ -244,12 +245,10 @@ impl FlashMeasure {
     }
 
     pub fn tick(&self, now: Instant) -> FlashMeasureStep {
-        let limit = if self.seen {
-            FLASH_MEASURE_MAX
-        } else {
-            FLASH_MEASURE_SEEN
-        };
-        if self.elapsed(now) >= limit {
+        let elapsed = self.elapsed(now);
+        if self.seen && elapsed >= FLASH_MEASURE_MAX {
+            FlashMeasureStep::Ready
+        } else if !self.seen && elapsed >= FLASH_MEASURE_SEEN {
             FlashMeasureStep::GaveUp
         } else {
             FlashMeasureStep::Wait
@@ -572,7 +571,7 @@ mod tests {
         );
         let mut m = FlashMeasure::new(now);
         assert_eq!(m.on_frame(&frame(true), at(60)), FlashMeasureStep::Wait);
-        assert_eq!(m.tick(now + FLASH_MEASURE_MAX), FlashMeasureStep::GaveUp);
+        assert_eq!(m.tick(now + FLASH_MEASURE_MAX), FlashMeasureStep::Ready);
     }
 
     #[test]
