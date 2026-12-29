@@ -14,6 +14,7 @@ omacam-core        no UI, no camera library; unit-tested
   lens             the lens table (TOML) matched to the cameras present
   zoom             the lens ladder, thresholds, hysteresis, slider maths
   switch           the stream state machine (stop one camera, start the next)
+  stall            noticing a stream without pictures: one more start, then the end
   capture          the still sequence (lock, reconfigure, discard, keep, restore;
                    or one frame of a still stream beside the preview)
   pixels           reading RGB, YUYV and NV12 frames as RGB
@@ -87,6 +88,14 @@ skips frames instead of queueing 9 MB copies.
   reconfigure as above. Bursts (Night, HDR) always reconfigure.
   On the Moto G60s (mtkisp50, the MediaTek DIP's two outputs) a photo is
   in its buffer 150-165 ms after the shutter instead of about 2 s.
+- **A camera that gives no pictures** (`stall`). The backend leaves out
+  frames that failed. A preview without a good frame for 4 s (8 s for its
+  first one, and four times the exposure on top) starts again, which sets
+  the camera up from scratch. If that brings no pictures either, the stream
+  and a recording end, and a message takes the place of the last picture;
+  the shutter or a return to the app tries again. After 30 s of pictures
+  the next failure gets a restart of its own. Time the program itself stood
+  still doesn't count.
 - **Camera memory.** Every start frees the previous stream's buffers
   first, and a still asks for two buffers. A start that fails for lack of
   memory is retried once after releasing the camera manager, then with one

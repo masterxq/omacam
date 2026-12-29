@@ -242,6 +242,9 @@ struct App {
     zoom_indicator: gtk::Label,
     status: gtk::Label,
     status_box: gtk::Box,
+    spinner: gtk::Spinner,
+    /// The view says that the camera was given up.
+    stalled: Cell<bool>,
     shutter: gtk::Button,
     flip: gtk::Button,
     thumb: gtk::Button,
@@ -896,6 +899,8 @@ fn build(gtk_app: &adw::Application, cli: Cli) {
         zoom_indicator,
         status,
         status_box,
+        spinner,
+        stalled: Cell::new(false),
         shutter,
         flip,
         thumb,
@@ -1542,7 +1547,32 @@ impl App {
                 }
             }
         }
+        self.show_stalled();
         self.refresh();
+    }
+
+    /// A camera that gives no pictures, also after another start: a word
+    /// about it in place of its last picture, and the end of a recording.
+    fn show_stalled(self: &Rc<Self>) {
+        let stalled = self
+            .controller
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.view().stalled);
+        if self.stalled.replace(stalled) == stalled {
+            return;
+        }
+        if stalled {
+            self.stop_recording();
+            self.viewfinder.clear();
+            self.shown_camera.borrow_mut().take();
+            self.status
+                .set_label("The camera sends no pictures.\nPress the shutter to try again.");
+        } else {
+            self.status.set_label("Starting the camera…");
+        }
+        self.spinner.set_visible(!stalled);
+        self.status_box.set_visible(true);
     }
 
     fn with_controller<R>(&self, f: impl FnOnce(&mut Controller) -> R) -> Option<R> {
@@ -2838,6 +2868,11 @@ impl App {
     /// The shutter button, a volume key or the control socket: start the
     /// self-timer if one is set, or cancel a running one.
     fn press_shutter(self: &Rc<Self>) {
+        // Not a photo or a recording: the camera once more.
+        if self.stalled.get() {
+            self.take_photo();
+            return;
+        }
         let video = self
             .controller
             .borrow()

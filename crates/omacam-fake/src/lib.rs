@@ -198,6 +198,8 @@ pub struct Faults {
     /// The flash LED is lit: the scene has [`Options::flash_light`] more
     /// light, and the exposure walks to it over a few frames.
     pub flash_lit: bool,
+    /// So many streams, from the running one on, give no frames.
+    pub silent_streams: u32,
 }
 
 enum Msg {
@@ -430,6 +432,10 @@ fn handle(
             stream: req,
             controls,
         } => {
+            if stream.is_some() {
+                let mut f = faults.lock().unwrap();
+                f.silent_streams = f.silent_streams.saturating_sub(1);
+            }
             stop(stream, sink);
             let limit = faults.lock().unwrap().memory_limit_pixels;
             let fits = |s: &Size| limit.is_none_or(|l| fit(*s, opts.max_size).pixels() <= l);
@@ -547,6 +553,10 @@ fn step(s: &mut Stream, sink: &EventSink, opts: &Options, faults: &Mutex<Faults>
         return;
     }
     if now < s.next_frame {
+        return;
+    }
+    if faults.lock().unwrap().silent_streams > 0 {
+        s.next_frame += opts.frame_interval;
         return;
     }
     // An auto-exposure that walks from the start hint towards what the

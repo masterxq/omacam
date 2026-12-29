@@ -16,6 +16,7 @@ use crate::framing;
 pub use crate::framing::Transform;
 use crate::lens::{Facing, Lens, LensTable, Role, TableSpec};
 use crate::lowlight::{self, LowLight};
+use crate::stall::{StallWatch, Verdict};
 use crate::switch::{Action, FrameKind, SwitchController, Target};
 use crate::zoom::{Ladder, ZoomPlanner, ZoomSource};
 
@@ -195,6 +196,10 @@ pub struct ViewState {
     pub lens_name: String,
     pub switching: bool,
     pub capturing: bool,
+    /// The camera gave no pictures, also after another start, and is
+    /// stopped: [`Controller::shutter`] and [`Controller::resume`] try it
+    /// again.
+    pub stalled: bool,
     pub can_flip: bool,
     /// The back side has a macro lens to turn on.
     pub can_macro: bool,
@@ -346,6 +351,9 @@ pub struct Controller {
     last_meta: Option<(usize, FrameMeta)>,
     suspended: bool,
     retry_at: Option<Instant>,
+    stall: StallWatch,
+    /// Given up on the camera ([`ViewState::stalled`]).
+    stalled: bool,
     mode: Mode,
     recording: bool,
     low_light: LowLight,
@@ -420,6 +428,8 @@ impl Controller {
             last_meta: None,
             suspended: true,
             retry_at: None,
+            stall: StallWatch::default(),
+            stalled: false,
             mode: Mode::Photo,
             recording: false,
             low_light: LowLight::default(),
@@ -557,6 +567,7 @@ impl Controller {
             lens_name: lens.map(|l| l.name.clone()).unwrap_or_default(),
             switching: self.switch.is_switching(),
             capturing: self.busy(),
+            stalled: self.stalled,
             can_flip: self.back.is_some() && self.front.is_some(),
             can_macro: self.facing == Facing::Back && self.macro_side.is_some(),
             macro_on: self.facing == Facing::Back && self.macro_on,
@@ -882,6 +893,7 @@ impl Controller {
         if self.suspended {
             return;
         }
+        self.stalled = false;
         // Another camera: metering, the EV slider and a lock start over.
         let next = self.side().map(|s| self.table.get(s.lens()).id.clone());
         if let (Some(wanted), Some(next)) = (self.switch.wanted(), next) {
@@ -902,6 +914,7 @@ impl Controller {
         self.forget_tap();
         self.suspended = false;
         self.retry_at = None;
+        self.stall.reset();
         self.request_preview(now, &mut out);
         self.sync_light(&mut out);
         out
@@ -911,6 +924,7 @@ impl Controller {
     pub fn suspend(&mut self, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
         self.suspended = true;
+        self.stalled = false;
         self.recording = false;
         self.queued = false;
         self.retry_at = None;
@@ -1463,6 +1477,9 @@ impl Controller {
         if self.recording || self.side().is_none() || self.suspended {
             return out;
         }
+        if self.stalled {
+            return self.resume(now);
+        }
         if self.busy() || self.switch.is_switching() {
             tracing::info!("shutter: one more photo after this");
             self.queued = true;
@@ -1957,12 +1974,62 @@ impl Controller {
                 }
             }
         }
+        self.check_stall(now, &mut out);
         if self.retry_at.is_some_and(|t| now >= t) {
             self.retry_at = None;
             self.request_preview(now, &mut out);
         }
         self.sync_light(&mut out);
         out
+    }
+
+    /// A preview that gives no pictures starts again, once; then it ends,
+    /// rather than leave its last picture on screen. (A still that doesn't
+    /// come has a limit of its own and ends in a new preview.)
+    fn check_stall(&mut self, now: Instant, out: &mut Vec<Output>) {
+        let Some((generation, target)) = self.switch.streaming() else {
+            return;
+        };
+        if target.purpose != Purpose::Preview {
+            return;
+        }
+        let manual = self
+            .table
+            .lenses()
+            .get(target.lens)
+            .and_then(|l| self.exposure.effective(&l.caps).shutter.manual());
+        let auto = self.last_meta.as_ref().and_then(|(_, m)| m.exposure_us);
+        let longest = manual.max(auto).unwrap_or(0).max(0) as u64;
+        let verdict = self
+            .stall
+            .check(generation, Duration::from_micros(longest), now);
+        if verdict == Verdict::Fine {
+            return;
+        }
+        if self.busy() {
+            out.push(Output::Error(
+                "Photo failed: the camera sends no pictures".into(),
+            ));
+        }
+        self.capture.abort();
+        self.abort_flash();
+        self.queued = false;
+        self.forget_tap();
+        match self.target(Purpose::Preview) {
+            Some(target) if verdict == Verdict::Restart => {
+                tracing::warn!(generation, "no pictures from the camera: starting it again");
+                out.push(Output::Error(
+                    "The camera sends no pictures: starting it again".into(),
+                ));
+                let actions = self.switch.restart(target, now);
+                self.run(actions, out);
+            }
+            _ => {
+                tracing::error!(generation, "still no pictures from the camera: stopping it");
+                self.stalled = true;
+                self.request(None, now, out);
+            }
+        }
     }
 
     fn picture(&self, frame: Frame, lens_idx: usize, purpose: Purpose) -> Output {
@@ -2043,6 +2110,7 @@ impl Controller {
                 }
                 self.focus.reset();
                 let actions = self.switch.on_started(generation);
+                self.stall.on_started(generation, now);
                 self.beside = still.map(|s| (generation, s));
                 let refused = still.is_none()
                     && self
@@ -2073,7 +2141,11 @@ impl Controller {
                 self.queued = false;
                 out.push(Output::Error(message));
                 if !self.suspended && self.switch.wanted().is_none() {
-                    self.retry_at = Some(now + RETRY_AFTER);
+                    if self.stall.restarted() {
+                        self.stalled = true;
+                    } else {
+                        self.retry_at = Some(now + RETRY_AFTER);
+                    }
                 }
             }
             Event::Frame(frame) => self.on_frame(frame, now, &mut out),
@@ -2086,6 +2158,7 @@ impl Controller {
         if self.switch.on_frame(frame.generation, now) == FrameKind::Stale {
             return;
         }
+        self.stall.on_frame(frame.generation, now);
         let Some((_, target)) = self.switch.streaming() else {
             return;
         };
@@ -2629,6 +2702,84 @@ mirror = true
         assert!(c
             .on_event(Event::Stopped { generation: g2 }, now)
             .is_empty());
+    }
+
+    /// Tick every 100 ms until the controller has something to say.
+    fn silence(c: &mut Controller, from: Instant) -> (Vec<Output>, Instant) {
+        for i in 1..300 {
+            let now = from + Duration::from_millis(100 * i);
+            let out = c.tick(now);
+            if !out.is_empty() {
+                return (out, now);
+            }
+        }
+        panic!("nothing happened in 30 s");
+    }
+
+    #[test]
+    fn a_silent_camera_starts_again_once_and_then_stops_for_good() {
+        let mut c = Controller::new(&spec(), &cameras(), Options::default());
+        let t0 = Instant::now();
+        open(&mut c, t0);
+        let (out, now) = silence(&mut c, t0);
+        assert!(now - t0 >= crate::stall::PAUSE);
+        let (g, cam, purpose) = start_of(&out);
+        assert_eq!((cam.as_str(), purpose), ("main", Purpose::Preview));
+        assert!(out.iter().any(|o| matches!(o, Output::Error(_))));
+
+        // Still nothing: it stops and stays stopped.
+        c.on_event(started(g, "main"), now);
+        let (out, now) = silence(&mut c, now);
+        assert!(matches!(
+            commands(&out).as_slice(),
+            [Command::Stop { generation }] if *generation == g
+        ));
+        assert!(c.view().stalled);
+        c.on_event(Event::Stopped { generation: g }, now);
+        for i in 1..600 {
+            assert!(c.tick(now + Duration::from_millis(100 * i)).is_empty());
+        }
+
+        // The shutter tries again, with a restart to spare.
+        let now = now + Duration::from_secs(61);
+        let (g, _, purpose) = start_of(&c.shutter(now));
+        assert_eq!(purpose, Purpose::Preview);
+        assert!(!c.view().stalled);
+        c.on_event(started(g, "main"), now);
+        let (out, _) = silence(&mut c, now);
+        start_of(&out);
+    }
+
+    #[test]
+    fn a_photo_ends_when_the_camera_goes_silent() {
+        let mut c = Controller::new(&spec(), &cameras(), Options::default());
+        let t0 = Instant::now();
+        let g = open(&mut c, t0);
+        let (still, _, purpose) = start_of(&c.shutter(t0));
+        assert_eq!(purpose, Purpose::Still);
+        assert!(still > g);
+        c.on_event(started(still, "main"), t0);
+        let (out, _) = silence(&mut c, t0);
+        assert_eq!(start_of(&out).2, Purpose::Preview);
+        assert!(!c.view().stalled);
+    }
+
+    #[test]
+    fn a_camera_that_fails_to_start_after_a_stall_is_not_tried_forever() {
+        let mut c = Controller::new(&spec(), &cameras(), Options::default());
+        let t0 = Instant::now();
+        open(&mut c, t0);
+        let (out, now) = silence(&mut c, t0);
+        let (g, _, _) = start_of(&out);
+        c.on_event(
+            Event::Error {
+                generation: Some(g),
+                message: "broken".into(),
+            },
+            now,
+        );
+        assert!(c.view().stalled);
+        assert!(c.tick(now + RETRY_AFTER * 2).is_empty());
     }
 
     #[test]

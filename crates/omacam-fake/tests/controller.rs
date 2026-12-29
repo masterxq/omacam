@@ -164,6 +164,21 @@ fn zoom_across_all_lenses_and_back() {
 }
 
 #[test]
+fn a_camera_gone_silent_comes_back_with_another_start() {
+    let mut rig = Rig::new(fast());
+    let out = rig.controller.resume(Instant::now());
+    rig.apply(out);
+    assert!(rig.run_until(Duration::from_secs(2), |r| r.showing(MAIN)));
+
+    rig.backend.faults.lock().unwrap().silent_streams = 1;
+    assert!(rig.run_until(Duration::from_secs(8), |r| !r.errors.is_empty()));
+    rig.shown.clear();
+    assert!(rig.run_until(Duration::from_secs(2), |r| r.showing(MAIN)));
+    assert!(!rig.controller.view().stalled);
+    assert_eq!(rig.errors.len(), 1, "{:?}", rig.errors);
+}
+
+#[test]
 fn a_night_burst_holds_one_exposure_and_the_preview_returns() {
     let mut rig = Rig::new(fast());
     let spec = capture::BurstSpec {

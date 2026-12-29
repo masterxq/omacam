@@ -217,6 +217,17 @@ impl SwitchController {
         self.drive()
     }
 
+    /// Start the running stream again as `target`, although nothing about
+    /// it changed: it gives no pictures.
+    pub fn restart(&mut self, target: Target, now: Instant) -> Vec<Action> {
+        if !matches!(self.state, State::Streaming { .. }) {
+            return Vec::new();
+        }
+        self.switch_began.get_or_insert(now);
+        self.wanted = Some(target.clone());
+        self.start(target)
+    }
+
     pub fn on_started(&mut self, generation: u64) -> Vec<Action> {
         if let State::Starting {
             generation: g,
