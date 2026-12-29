@@ -840,7 +840,11 @@ impl Controller {
                         still_buffers: self.opts.still_buffers,
                         video: target.video,
                         sensor: lens.video_60.filter(|_| target.video_60),
-                        buffers: self.opts.preview_buffers,
+                        buffers: self
+                            .table
+                            .beside_buffers()
+                            .filter(|_| target.still_beside)
+                            .unwrap_or(self.opts.preview_buffers),
                         fallbacks: Vec::new(),
                         raw: false,
                     },
@@ -1586,8 +1590,15 @@ impl Controller {
             let l = self.table.get(s.lens());
             l.still.is_none() || l.still == l.preview
         });
+        let mode = if quick {
+            capture::Mode::Quick
+        } else if self.runs_beside() {
+            capture::Mode::Beside
+        } else {
+            capture::Mode::Full
+        };
         let meta = self.last_meta.as_ref().map(|(_, m)| m);
-        let step = self.capture.begin_flash(quick, meta, now);
+        let step = self.capture.begin_flash(mode, meta, now);
         self.capture_step(step, now, out);
     }
 
@@ -1614,10 +1625,7 @@ impl Controller {
         // A still mode no bigger than the preview's gains nothing from a
         // stop and a start: take the next preview frame.
         let same_mode = l.still.is_none() || l.still == l.preview;
-        let beside = self
-            .switch
-            .streaming()
-            .is_some_and(|(g, _)| self.beside.is_some_and(|(b, _)| b == g));
+        let beside = self.runs_beside();
         let wanted = match self.opts.capture_mode {
             capture::Mode::Burst(_) if !self.table.bursts() => {
                 tracing::info!(
@@ -1637,6 +1645,13 @@ impl Controller {
         let meta = self.last_meta.as_ref().map(|(_, m)| m);
         let step = self.capture.begin(mode, autofocus, meta, now);
         self.capture_step(step, now, out);
+    }
+
+    /// The running stream has a still stream beside it, and it works.
+    fn runs_beside(&self) -> bool {
+        self.switch.streaming().is_some_and(|(g, t)| {
+            self.beside.is_some_and(|(b, _)| b == g) && !self.no_beside.contains(&t.camera)
+        })
     }
 
     /// Busy with a photo: taking it, or waiting under the flash's light.
@@ -1841,13 +1856,11 @@ impl Controller {
                     self.request(Some(target), now, out);
                 }
             }
-            Step::Capture => {
-                if let Some((generation, _)) = self.switch.streaming() {
-                    out.push(Output::Backend(Command::Capture { generation }));
-                }
-            }
-            Step::Fire => {
-                if let Some((generation, _)) = self.switch.streaming() {
+            Step::Capture | Step::Fire | Step::FireAndCapture => {
+                let Some((generation, _)) = self.switch.streaming() else {
+                    return;
+                };
+                if step != Step::Capture {
                     out.push(Output::Backend(Command::SetControls {
                         generation,
                         controls: crate::backend::Controls {
@@ -1855,6 +1868,9 @@ impl Controller {
                             ..Default::default()
                         },
                     }));
+                }
+                if step != Step::Fire {
+                    out.push(Output::Backend(Command::Capture { generation }));
                 }
             }
             Step::Fail(msg) => {
@@ -2149,6 +2165,17 @@ impl Controller {
                 }
             }
             Event::Frame(frame) => self.on_frame(frame, now, &mut out),
+            Event::StillFailed { generation } => {
+                let camera = match self.switch.streaming() {
+                    Some((g, t)) if g == generation => t.camera.clone(),
+                    _ => return out,
+                };
+                tracing::warn!(camera, "the still stream beside the preview doesn't work");
+                self.no_beside.insert(camera);
+                let meta = self.last_meta.as_ref().map(|(_, m)| m);
+                let step = self.capture.on_beside_failed(meta, now);
+                self.capture_step(step, now, &mut out);
+            }
         }
         self.sync_light(&mut out);
         out
@@ -2168,7 +2195,8 @@ impl Controller {
         }
         if frame.still {
             // From the still stream beside the preview.
-            if self.capture.on_beside_frame(&frame.meta, now) == Step::Keep {
+            let step = self.capture.on_beside_frame(&frame.meta, now);
+            if step == Step::Keep {
                 if let Some(r) = self.capture.last_still() {
                     let m = &r.meta;
                     tracing::info!(
@@ -2183,6 +2211,8 @@ impl Controller {
                     );
                 }
                 out.push(self.picture(frame, lens_idx, Purpose::Still));
+            } else {
+                self.capture_step(step, now, out);
             }
             return;
         }
@@ -3803,6 +3833,51 @@ still = [2592, 1940]
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_still_stream_without_pictures_gives_way_to_the_still_mode() {
+        fn stream_of(out: &[Output]) -> (u64, StreamRequest) {
+            match commands(out).as_slice() {
+                [Command::Start {
+                    generation, stream, ..
+                }] => (*generation, stream.clone()),
+                other => panic!("{other:?}"),
+            }
+        }
+        let now = Instant::now();
+        let table = format!("beside_buffers = 12\n{SPEC}");
+        let spec = TableSpec::parse(&table).unwrap();
+        let mut c = Controller::new(&spec, &cameras(), Options::default());
+        let (g, stream) = stream_of(&c.resume(now));
+        assert!(stream.still.is_some());
+        assert_eq!(stream.buffers, 12);
+        let mut e = started(g, "main");
+        if let Event::Started { still, .. } = &mut e {
+            *still = Some(Size::new(4080, 3072));
+        }
+        c.on_event(e, now);
+        c.on_event(frame(g, "main", 10_000), now);
+        assert_eq!(
+            commands(&c.shutter(now)),
+            vec![&Command::Capture { generation: g }]
+        );
+        let out = c.on_event(Event::StillFailed { generation: g }, now);
+        let (still, stream) = stream_of(&out);
+        assert_eq!(stream.purpose, Purpose::Still);
+        // The preview comes back without the stream that doesn't work.
+        c.on_event(started(still, "main"), now);
+        let mut out = Vec::new();
+        for ms in (0..3000).step_by(100) {
+            let at = now + Duration::from_millis(ms);
+            out = c.on_event(frame(still, "main", 10_000), at);
+            if !commands(&out).is_empty() {
+                break;
+            }
+        }
+        let (_, stream) = stream_of(&out);
+        assert_eq!((stream.purpose, stream.still), (Purpose::Preview, None));
+        assert_eq!(stream.buffers, Options::default().preview_buffers);
     }
 
     #[test]

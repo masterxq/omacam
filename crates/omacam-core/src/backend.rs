@@ -646,6 +646,11 @@ pub enum Event {
         still: Option<Size>,
     },
     Frame(Frame),
+    /// The still stream beside the preview gave no picture, twice in a row.
+    /// The preview runs on.
+    StillFailed {
+        generation: u64,
+    },
     /// Something the user should know that isn't a failure (a still taken
     /// at a smaller size than asked).
     Notice {

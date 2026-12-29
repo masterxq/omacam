@@ -11,9 +11,11 @@
 #   2328x1748 (2x2 binned) and 4656x3496, both the whole field of view.
 #   IMX376K: 2592x1940 (2x2 binned) alone. IMX371: 2304x1728 (2x2 binned)
 #   alone; its full resolution readout is a Quad Bayer pattern the kernel
-#   doesn't offer. The previews are half of the binned modes, scaled by the
-#   ISP; the photos come from the still size. libcamera may adjust the
-#   sizes; the app uses what it gets.
+#   doesn't offer. The previews are scaled by the ISP to 1080 lines, the
+#   width of the screen; the photos come from the still size. libcamera may
+#   adjust the sizes; the app uses what it gets.
+# beside_buffers: the preview goes on while the ISP works on a photo's raw
+#   images; 12 frames are 400 ms.
 # video: 16:9 of the IMX519's binned mode over its whole width, and of the
 #   other two sensors, scaled by the ISP.
 # video_60: the IMX519's binned mode gives 30 frames a second. Its 1080p
@@ -41,6 +43,7 @@
 device = "enchilada"
 max_zoom = 8.0
 metering = "center"
+beside_buffers = 12
 video_encoder = "qcom-venus-encoder"
 
 [flash]
@@ -51,7 +54,7 @@ role = "main"
 name = "Main"
 id = "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a" # Sony IMX519
 zoom = 1.0
-preview = [1164, 874]
+preview = [1440, 1080]
 still = [4656, 3496]
 video = [1920, 1080]
 video_60 = { size = [1920, 1080], binning = 2 }
@@ -63,7 +66,7 @@ role = "tele"
 name = "Tele"
 id = "/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10" # Sony IMX376K
 zoom = 1.07
-preview = [1296, 970]
+preview = [1440, 1080]
 still = [2592, 1940]
 video = [1920, 1080]
 coverage = [1.0, 1.0]
@@ -75,7 +78,7 @@ name = "Front"
 id = "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@10" # Sony IMX371
 zoom = 1.0
 max_zoom = 4.0
-preview = [1152, 864]
+preview = [1440, 1080]
 still = [2304, 1728]
 video = [1920, 1080]
 coverage = [1.0, 1.0]

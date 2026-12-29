@@ -25,7 +25,7 @@
 //! next request: the preview runs on, at its settled exposure and focus.
 //! Where it doesn't, the preview starts alone, as before.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::ptr::NonNull;
 use std::sync::mpsc;
@@ -109,6 +109,12 @@ enum Msg {
         removed: Option<String>,
     },
     Completed(Request),
+    /// The preview's buffer of a request came back; the request is still
+    /// with the camera.
+    PreviewDone {
+        generation: u64,
+        cookie: u64,
+    },
     Release {
         generation: u64,
         cookie: u64,
@@ -246,6 +252,14 @@ struct StillStream {
     free: Vec<usize>,
     /// Stills asked for and not yet put on a request.
     wanted: u32,
+    /// Requests with a still that the camera has.
+    in_flight: usize,
+    /// The last still came back without a picture.
+    failed: bool,
+    /// Requests whose preview frame went out before they completed.
+    shown: HashSet<u64>,
+    /// The metadata of the last completed request.
+    last_meta: Option<FrameMeta>,
 }
 
 /// The streams a start asks libcamera for, in the order tried.
@@ -326,6 +340,7 @@ impl Worker {
                 }
                 Msg::Cmd(cmd) => self.command(cmd, &rx),
                 Msg::Completed(req) => self.completed(req),
+                Msg::PreviewDone { generation, cookie } => self.preview_done(generation, cookie),
                 Msg::Release { generation, cookie } => self.release(generation, cookie),
             }
         }
@@ -854,6 +869,10 @@ impl Worker {
                     free: (0..buffers.len()).rev().collect(),
                     buffers,
                     wanted: 0,
+                    in_flight: 0,
+                    failed: false,
+                    shown: HashSet::new(),
+                    last_meta: None,
                 })
             }
             None => None,
@@ -893,6 +912,17 @@ impl Worker {
         cam.on_request_completed(move |req| {
             let _ = me.send(Msg::Completed(req));
         });
+        if still.is_some() {
+            let me = self.me.clone();
+            cam.on_buffer_completed(move |req, done| {
+                if done == stream {
+                    let _ = me.send(Msg::PreviewDone {
+                        generation,
+                        cookie: req.cookie(),
+                    });
+                }
+            });
+        }
 
         let awb_modes = cam
             .controls()
@@ -998,9 +1028,20 @@ impl Worker {
         if let Some(c) = a.pending_controls.take() {
             set_controls(req.controls_mut(), &c, hints, a.awb_modes, a.flash.as_ref());
         }
-        if let Err((req, e)) = a.cam.queue_request(req) {
-            tracing::warn!(error = %e, "requeue failed");
-            a.idle.push(req);
+        let carries_still = a
+            .still
+            .as_ref()
+            .is_some_and(|s| req.find_buffer(&s.stream).is_some());
+        match a.cam.queue_request(req) {
+            Ok(()) => {
+                if let Some(st) = a.still.as_mut().filter(|_| carries_still) {
+                    st.in_flight += 1;
+                }
+            }
+            Err((req, e)) => {
+                tracing::warn!(error = %e, "requeue failed");
+                a.idle.push(req);
+            }
         }
     }
 
@@ -1019,6 +1060,14 @@ impl Worker {
             .as_ref()
             .and_then(|s| req.buffer::<BufRef>(&s.stream))
             .map(|b| b.index);
+        let mut shown = false;
+        if let Some(st) = &mut a.still {
+            shown = st.shown.remove(&req.cookie());
+            if still.is_some() {
+                st.in_flight = st.in_flight.saturating_sub(1);
+            }
+            st.last_meta = Some(meta.clone());
+        }
         let (generation, size, stride, layout) = (a.generation, a.size, a.stride, a.layout);
         let camera = a.camera_id.clone();
         let preview = req.buffer::<BufRef>(&a.stream).map(|b| b.index);
@@ -1027,7 +1076,7 @@ impl Worker {
                 .metadata()
                 .is_some_and(|m| m.status() == FrameMetadataStatus::Success)
         });
-        match preview.filter(|_| ok) {
+        match preview.filter(|_| ok && !shown) {
             None => self.requeue(req),
             Some(i) => {
                 let raw = a.raw.as_ref().and_then(|r| {
@@ -1114,6 +1163,7 @@ impl Worker {
             .flatten();
         st.free.push(i);
         let (size, stride, layout) = (st.size, st.stride, st.layout);
+        let failed_before = std::mem::replace(&mut st.failed, copy.is_none());
         match copy {
             Some(data) => (self.sink)(Event::Frame(Frame {
                 generation,
@@ -1126,13 +1176,66 @@ impl Worker {
                 raw: None,
                 still: true,
             })),
-            None => tracing::warn!(
-                generation,
-                ok,
-                "a still frame came back without its picture"
-            ),
+            None => {
+                tracing::warn!(
+                    generation,
+                    ok,
+                    again = !failed_before,
+                    "a still frame came back without its picture"
+                );
+                if failed_before {
+                    (self.sink)(Event::StillFailed { generation });
+                } else {
+                    st.wanted = 1;
+                }
+            }
         }
     }
+
+    /// The preview's buffer of request `cookie` came back. Requests complete
+    /// in order, so the ones behind a still's wait until the still is done:
+    /// show their frames now, with the metadata known so far. The buffer
+    /// stays as it is until its request completes and is queued again.
+    fn preview_done(&mut self, generation: u64, cookie: u64) {
+        let Some(a) = self
+            .active
+            .as_mut()
+            .filter(|a| a.generation == generation && a.copy)
+        else {
+            return;
+        };
+        let Some(st) = a.still.as_mut().filter(|s| s.in_flight > 0) else {
+            return;
+        };
+        let (Some(meta), Some(fb)) = (&st.last_meta, a.buffers.get(cookie as usize)) else {
+            return;
+        };
+        let Some(done) = fb
+            .metadata()
+            .filter(|m| m.status() == FrameMetadataStatus::Success)
+        else {
+            return;
+        };
+        let Some(data) = copy_frame(&fb.data(), a.layout, a.stride, a.size.height) else {
+            return;
+        };
+        st.shown.insert(cookie);
+        (self.sink)(Event::Frame(Frame {
+            generation,
+            camera: a.camera_id.clone(),
+            size: a.size,
+            stride: a.stride,
+            layout: a.layout,
+            data: FrameData::Memory(data),
+            meta: FrameMeta {
+                timestamp_ns: done.timestamp(),
+                ..meta.clone()
+            },
+            raw: None,
+            still: false,
+        }));
+    }
+
     fn release(&mut self, generation: u64, cookie: u64) {
         let Some(a) = self.active.as_mut().filter(|a| a.generation == generation) else {
             return;
@@ -1155,7 +1258,7 @@ impl Worker {
                 Ok(Msg::Release { generation, cookie }) if generation == a.generation => {
                     a.lent.remove(&cookie);
                 }
-                Ok(Msg::Completed(_)) | Ok(Msg::Release { .. }) => {}
+                Ok(Msg::Completed(_) | Msg::PreviewDone { .. } | Msg::Release { .. }) => {}
                 Ok(other) => self.deferred.push_back(other),
                 Err(_) => break,
             }
@@ -1170,7 +1273,7 @@ impl Worker {
         // so they're dropped before the camera and its allocator.
         while let Ok(m) = rx.try_recv() {
             match m {
-                Msg::Completed(_) | Msg::Release { .. } => {}
+                Msg::Completed(_) | Msg::PreviewDone { .. } | Msg::Release { .. } => {}
                 other => self.deferred.push_back(other),
             }
         }

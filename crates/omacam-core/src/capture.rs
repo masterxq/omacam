@@ -156,6 +156,8 @@ pub enum Step {
     KeepAndRestore(Controls),
     /// Fire the camera's own flash on the running stream.
     Fire,
+    /// The same, and ask for a frame of its still stream.
+    FireAndCapture,
     /// Drop this frame.
     Discard,
     /// Give up and go back to the preview.
@@ -302,20 +304,32 @@ impl CaptureController {
     /// The shutter was pressed, for a photo with the camera's own flash (which
     /// has measured the scene): one frame of the still mode, or of the
     /// preview in quick mode, the one the flash lights.
-    pub fn begin_flash(&mut self, quick: bool, last: Option<&FrameMeta>, now: Instant) -> Step {
+    /// Beside mode takes it from the still stream while the preview goes on.
+    pub fn begin_flash(&mut self, mode: Mode, last: Option<&FrameMeta>, now: Instant) -> Step {
         if self.is_busy() {
             return Step::Nothing;
         }
         self.burst = None;
         self.flash = true;
-        if quick {
-            self.state = State::QuickFlash {
-                deadline: now + FLASH_WAIT,
-            };
-            return Step::Fire;
+        match mode {
+            Mode::Quick => {
+                self.state = State::QuickFlash {
+                    deadline: now + FLASH_WAIT,
+                };
+                Step::Fire
+            }
+            Mode::Beside => {
+                self.capture_beside(last, now);
+                Step::FireAndCapture
+            }
+            Mode::Full | Mode::Burst(_) => self.go_still_with_flash(last, now),
         }
+    }
+
+    /// Switch to the still mode; the flash fires there if the photo has one.
+    fn go_still_with_flash(&mut self, last: Option<&FrameMeta>, now: Instant) -> Step {
         match self.go_still(last, now) {
-            Step::StartStill(controls) => Step::StartStill(Controls {
+            Step::StartStill(controls) if self.flash => Step::StartStill(Controls {
                 flash: Some(FlashStep::Fire),
                 ..controls
             }),
@@ -384,6 +398,10 @@ impl CaptureController {
         let State::BesideStill { asked, .. } = self.state else {
             return Step::Discard;
         };
+        if self.flash && !lit(meta) && now < asked + FLASH_WAIT {
+            // Taken before the light came: the next one.
+            return Step::Capture;
+        }
         self.last_still = Some(StillReport {
             frames: 1,
             elapsed: now.saturating_duration_since(asked),
@@ -392,6 +410,15 @@ impl CaptureController {
         });
         self.state = State::Idle;
         Step::Keep
+    }
+
+    /// The stream beside the preview gave no picture: the photo comes from
+    /// the still mode alone.
+    pub fn on_beside_failed(&mut self, last: Option<&FrameMeta>, now: Instant) -> Step {
+        if !self.wants_beside_frame() {
+            return Step::Nothing;
+        }
+        self.go_still_with_flash(last, now)
     }
 
     /// True while waiting for a still from the stream beside the preview.
@@ -714,7 +741,7 @@ mod tests {
         };
         let last = meta(40_000, 8.0, None);
         let mut c = CaptureController::new();
-        match c.begin_flash(false, Some(&last), now) {
+        match c.begin_flash(Mode::Full, Some(&last), now) {
             Step::StartStill(ctl) => assert_eq!(ctl.flash, Some(FlashStep::Fire)),
             other => panic!("{other:?}"),
         }
@@ -733,7 +760,7 @@ mod tests {
 
         // The flash failed: a frame without it.
         let mut c = CaptureController::new();
-        c.begin_flash(false, Some(&last), now);
+        c.begin_flash(Mode::Full, Some(&last), now);
         c.on_still_frame(&frame(false), now);
         assert!(matches!(
             c.on_still_frame(&frame(false), now + FLASH_WAIT),
@@ -746,10 +773,29 @@ mod tests {
 
         // On the running preview.
         let mut c = CaptureController::new();
-        assert_eq!(c.begin_flash(true, Some(&last), now), Step::Fire);
+        assert_eq!(c.begin_flash(Mode::Quick, Some(&last), now), Step::Fire);
         assert_eq!(c.on_preview_frame(&frame(false), now), Step::Nothing);
         assert_eq!(c.on_preview_frame(&frame(true), now), Step::Keep);
         assert!(!c.is_busy());
+
+        // Beside the preview: a frame from before the light is not it.
+        assert_eq!(
+            c.begin_flash(Mode::Beside, Some(&last), now),
+            Step::FireAndCapture
+        );
+        assert_eq!(c.on_beside_frame(&frame(false), now), Step::Capture);
+        assert_eq!(c.on_beside_frame(&frame(true), now), Step::Keep);
+        assert!(!c.is_busy());
+        // Without a picture from there the still mode takes over.
+        c.begin_flash(Mode::Beside, Some(&last), now);
+        match c.on_beside_failed(Some(&last), now) {
+            Step::StartStill(ctl) => assert_eq!(ctl.flash, Some(FlashStep::Fire)),
+            other => panic!("{other:?}"),
+        }
+        assert!(c.wants_still_stream());
+        c.abort();
+        assert_eq!(c.on_beside_failed(Some(&last), now), Step::Nothing);
+
         // The next photo is one without.
         assert_eq!(c.begin(Mode::Quick, false, None, now), Step::Nothing);
         assert_eq!(c.on_preview_frame(&frame(false), now), Step::Keep);

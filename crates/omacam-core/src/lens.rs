@@ -189,6 +189,9 @@ struct TableFile {
     /// The app takes Night and HDR bursts of its own (see
     /// [`TableSpec::bursts`]); true when left out.
     bursts: Option<bool>,
+    /// Preview buffers while a still stream runs beside the preview (see
+    /// [`TableSpec::beside_buffers`]).
+    beside_buffers: Option<u32>,
     /// How the whole frame is metered (see [`TableSpec::metering`]).
     #[serde(default)]
     metering: Metering,
@@ -284,6 +287,7 @@ pub enum TableError {
 pub struct TableSpec {
     max_zoom: f64,
     bursts: bool,
+    beside_buffers: Option<u32>,
     metering: Metering,
     exif_orientation: bool,
     jpeg_encoder: Option<String>,
@@ -393,9 +397,15 @@ impl TableSpec {
                 spec
             }
         };
+        if file.beside_buffers == Some(0) {
+            return Err(TableError::Invalid(
+                "beside_buffers must be at least 1".into(),
+            ));
+        }
         Ok(TableSpec {
             max_zoom,
             bursts: file.bursts.unwrap_or(true),
+            beside_buffers: file.beside_buffers,
             metering: file.metering,
             exif_orientation: file.exif_orientation,
             jpeg_encoder: file.jpeg_encoder.filter(|n| !n.is_empty()),
@@ -449,6 +459,7 @@ impl TableSpec {
         TableSpec {
             max_zoom: DEFAULT_MAX_ZOOM,
             bursts: true,
+            beside_buffers: None,
             metering: Metering::default(),
             exif_orientation: false,
             jpeg_encoder: None,
@@ -466,6 +477,14 @@ impl TableSpec {
     /// work and stay hidden.
     pub fn bursts(&self) -> bool {
         self.bursts
+    }
+
+    /// How many buffers the preview gets while a still stream runs beside
+    /// it. Requests complete in order: the ones behind a photo's wait for
+    /// it, and the preview needs enough of them to run on meanwhile. The
+    /// app's usual number when left out.
+    pub fn beside_buffers(&self) -> Option<u32> {
+        self.beside_buffers
     }
 
     /// Whether a photo keeps the frame's pixels as the camera gave them
@@ -595,6 +614,7 @@ impl TableSpec {
             lenses,
             max_zoom: self.max_zoom,
             bursts: self.bursts,
+            beside_buffers: self.beside_buffers,
             flash: self.flash.clone(),
         }
     }
@@ -606,6 +626,7 @@ pub struct LensTable {
     lenses: Vec<Lens>,
     max_zoom: f64,
     bursts: bool,
+    beside_buffers: Option<u32>,
     flash: FlashSpec,
 }
 
@@ -658,6 +679,12 @@ impl LensTable {
     /// Whether the app may take bursts of its own ([`TableSpec::bursts`]).
     pub fn bursts(&self) -> bool {
         self.bursts
+    }
+
+    /// The preview's buffers beside a still stream
+    /// ([`TableSpec::beside_buffers`]).
+    pub fn beside_buffers(&self) -> Option<u32> {
+        self.beside_buffers
     }
 
     /// The flash LED ([`TableSpec::flash`]).
@@ -829,6 +856,20 @@ mod tests {
         let off = TableSpec::parse("bursts = false\n").unwrap();
         assert!(!off.bursts() && !off.resolve(&[]).bursts());
         assert!(TableSpec::parse("bursts = \"no\"\n").is_err());
+    }
+
+    #[test]
+    fn a_table_may_ask_for_more_buffers_beside_a_still_stream() {
+        let of = |text| {
+            TableSpec::parse(text)
+                .unwrap()
+                .resolve(&[])
+                .beside_buffers()
+        };
+        assert_eq!(of(""), None);
+        assert_eq!(of("beside_buffers = 12\n"), Some(12));
+        assert!(TableSpec::parse("beside_buffers = 0\n").is_err());
+        assert_eq!(TableSpec::lisbon().beside_buffers(), None);
     }
 
     #[test]

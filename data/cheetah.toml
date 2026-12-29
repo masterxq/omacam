@@ -20,6 +20,10 @@
 #   mode and the HDR chip then stay hidden, and a Night or HDR photo asked
 #   for anyway (settings, command line, script) is a single photo. Left
 #   out, as here, it is true. One key for the device, beside max_zoom.
+# beside_buffers: how many buffers the preview gets while it runs with a
+#   still stream beside it. Requests complete in order, so the ones behind a
+#   photo's wait for it; the preview goes on as long as the buffers last.
+#   The app's usual number when left out. One key for the device.
 # metering: "center" to give the center of the picture more weight when the
 #   camera meters the whole frame. Left out, as here, it is "matrix": every
 #   part counts the same. A tap meters its point either way. One key for the
