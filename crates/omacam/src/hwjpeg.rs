@@ -160,6 +160,7 @@ const VIDIOC_DQBUF: libc::c_ulong = ioc(READ_WRITE, 17, std::mem::size_of::<Buff
 const VIDIOC_STREAMON: libc::c_ulong = ioc(WRITE, 18, std::mem::size_of::<i32>());
 const VIDIOC_STREAMOFF: libc::c_ulong = ioc(WRITE, 19, std::mem::size_of::<i32>());
 const VIDIOC_S_CTRL: libc::c_ulong = ioc(READ_WRITE, 28, std::mem::size_of::<Control>());
+const VIDIOC_G_SELECTION: libc::c_ulong = ioc(READ_WRITE, 94, std::mem::size_of::<Selection>());
 const VIDIOC_S_SELECTION: libc::c_ulong = ioc(READ_WRITE, 95, std::mem::size_of::<Selection>());
 
 /// One ioctl on `fd` with `arg`, retried when a signal interrupts it.
@@ -267,6 +268,25 @@ fn find(name: &str) -> Result<PathBuf> {
     bail!("no V4L2 device named {name}")
 }
 
+/// Whether the encoder can leave out the edge of its input (a driver without
+/// a crop doesn't know the call).
+fn crops(fd: RawFd) -> bool {
+    let mut sel = Selection {
+        type_: BUF_TYPE_VIDEO_OUTPUT,
+        target: SEL_TGT_CROP,
+        ..Default::default()
+    };
+    ioctl(fd, VIDIOC_G_SELECTION, &mut sel, "get the crop").is_ok()
+}
+
+/// The part of `rect` (x, y, w, h) an encoder without a crop can take: a
+/// photo of whole blocks of 16 in width, from the middle.
+fn whole_blocks(rect: (u32, u32, u32, u32), half: bool) -> (u32, u32, u32, u32) {
+    let block = if half { 32 } else { 16 };
+    let w = rect.2 / block * block;
+    (rect.0 + (((rect.2 - w) / 2) & !1), rect.1, w, rect.3)
+}
+
 /// A photo the encoder made.
 pub struct Encoded {
     pub jpeg: Vec<u8>,
@@ -295,14 +315,21 @@ pub fn encode(
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
     let fd = dev.as_raw_fd();
+    let crops = crops(fd);
+    let rect = if crops {
+        rect
+    } else {
+        whole_blocks(rect, half)
+    };
     let (w, h) = if half {
         ((rect.2 / 2) & !1, (rect.3 / 2) & !1)
     } else {
         (rect.2 & !1, rect.3 & !1)
     };
     // The encoder reads whole 16x16 blocks, and the chroma of a one-plane
-    // NV12 buffer after the block rows of luma.
-    let align = |v: u32| v.next_multiple_of(16);
+    // NV12 buffer after the block rows of luma. Without a crop the input is
+    // as large as the photo.
+    let align = |v: u32| if crops { v.next_multiple_of(16) } else { v };
     let mut pix = PixFormatMplane {
         width: align(w),
         height: align(h),
@@ -314,7 +341,11 @@ pub fn encode(
     let src = set_format(fd, BUF_TYPE_VIDEO_OUTPUT_MPLANE, pix)?;
     let stride = src.plane_fmt[0].bytesperline as usize;
     let rows = src.height as usize;
-    if src.pixelformat != PIX_FMT_NV12 || stride < w as usize || rows < h as usize {
+    if src.pixelformat != PIX_FMT_NV12
+        || stride < w as usize
+        || rows < h as usize
+        || (!crops && (src.width, src.height) != (w, h))
+    {
         bail!("the JPEG encoder doesn't take {w}x{h} NV12");
     }
     pix = PixFormatMplane {
@@ -331,19 +362,21 @@ pub fn encode(
     if dst.pixelformat != PIX_FMT_JPEG {
         bail!("the JPEG encoder doesn't give JPEG");
     }
-    let mut sel = Selection {
-        type_: BUF_TYPE_VIDEO_OUTPUT,
-        target: SEL_TGT_CROP,
-        r: Rect {
-            width: w,
-            height: h,
+    if crops {
+        let mut sel = Selection {
+            type_: BUF_TYPE_VIDEO_OUTPUT,
+            target: SEL_TGT_CROP,
+            r: Rect {
+                width: w,
+                height: h,
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
-    };
-    ioctl(fd, VIDIOC_S_SELECTION, &mut sel, "set the crop")?;
-    if (sel.r.width, sel.r.height) != (w, h) {
-        bail!("the JPEG encoder won't crop to {w}x{h}");
+        };
+        ioctl(fd, VIDIOC_S_SELECTION, &mut sel, "set the crop")?;
+        if (sel.r.width, sel.r.height) != (w, h) {
+            bail!("the JPEG encoder won't crop to {w}x{h}");
+        }
     }
     let mut q = Control {
         id: CID_JPEG_COMPRESSION_QUALITY,
@@ -435,6 +468,13 @@ mod tests {
             assert_eq!(VIDIOC_S_FMT, 0xc0d0_5605);
             assert_eq!(VIDIOC_QBUF, 0xc058_560f);
         }
+    }
+
+    #[test]
+    fn without_a_crop_photos_are_whole_blocks_wide() {
+        assert_eq!(whole_blocks((0, 0, 4656, 3496), false), (0, 0, 4656, 3496));
+        assert_eq!(whole_blocks((10, 4, 1030, 772), false), (12, 4, 1024, 772));
+        assert_eq!(whole_blocks((0, 0, 4656, 3496), true), (8, 0, 4640, 3496));
     }
 
     #[test]

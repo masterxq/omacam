@@ -30,6 +30,11 @@
 # autofocus: true for both back cameras.
 # metering: center. The whole frame is metered with more weight on its
 #   center, as the calibration of the exposure of these cameras expects.
+# exif_orientation: true. A photo keeps the ISP's pixels and records the turn
+#   upright as the EXIF Orientation: the hardware encoder can't turn, and on
+#   the CPU it takes a good part of the time a photo takes.
+# jpeg_encoder: the SDM845's JPEG encoder (qcom-jpeg-enc, a driver of the
+#   kernel's), which takes the ISP's NV12 (BT.601, full range) as it is.
 # video_encoder: the SDM845's H.264 encoder (venus, a driver of the
 #   kernel's), more than 60 frames a second at 1080p.
 # rotation: left out, libcamera's Rotation property comes from the device
@@ -44,6 +49,8 @@ device = "enchilada"
 max_zoom = 8.0
 metering = "center"
 beside_buffers = 12
+exif_orientation = true
+jpeg_encoder = "qcom-jpeg-enc"
 video_encoder = "qcom-venus-encoder"
 
 [flash]
