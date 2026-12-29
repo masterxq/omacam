@@ -428,7 +428,10 @@ impl RecLink {
             );
             shift = omacam_core::framing::upright_to_frame_vector(up, lens.rotation, lens.mirror);
         }
-        if let Err(e) = self.tap.push_shifted(pixels, shift) {
+        if let Err(e) = self
+            .tap
+            .push_shifted(pixels, shift, Some(frame.meta.timestamp_ns))
+        {
             tracing::warn!(error = %e, "frame not recorded");
         }
     }

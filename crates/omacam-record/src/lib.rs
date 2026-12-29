@@ -567,6 +567,8 @@ struct Timing {
     /// Running time of the last frame, once stopping: audio after it goes.
     end: Option<gst::ClockTime>,
     last: Option<gst::ClockTime>,
+    /// Running time minus the camera's clock, for the least delayed frame.
+    lag: Option<i64>,
     frames: u64,
     /// Encoded pictures, and since when the encoder owes the next one: the
     /// last one, or the first frame after a pause.
@@ -1086,6 +1088,26 @@ fn tags(c: &Config) -> String {
     t
 }
 
+/// The furthest a frame's time may lie before its arrival: beyond that the
+/// camera's clock was set, or the camera has another one.
+const MAX_DELAY: i64 = 200_000_000;
+
+/// The time of a frame the camera took at `captured` (its own clock) and
+/// that is here at `now`, nanoseconds. Frames come evenly, but some are held
+/// up on their way: stamped as they arrive the video would stutter. `lag` is
+/// the difference of the clocks with the delay of the fastest frame so far.
+fn frame_time(lag: &mut Option<i64>, now: u64, captured: Option<u64>) -> u64 {
+    let Some(captured) = captured.filter(|&c| c > 0) else {
+        return now;
+    };
+    let here = now as i64 - captured as i64;
+    let lag = match *lag {
+        Some(l) if (0..=MAX_DELAY).contains(&(here - l)) => l,
+        _ => *lag.insert(here),
+    };
+    (captured as i64 + lag).max(0) as u64
+}
+
 impl Tap {
     /// The view of the current camera's frames (the zoom, and its center).
     pub fn set_view(&self, view: View) {
@@ -1128,19 +1150,22 @@ impl Tap {
     /// Hand a frame to the encoder, shared, not copied (see
     /// [`Tap::push_shifted`]).
     pub fn push<T: AsRef<[u8]> + Send + 'static>(&self, data: T) -> Result<()> {
-        self.push_shifted(data, (0.0, 0.0))
+        self.push_shifted(data, (0.0, 0.0), None)
     }
 
     /// Hand a frame to the encoder with its view moved by `shift` (shares
-    /// of the picture, in the frame's axes: stabilization). Its timestamp
-    /// is the pipeline clock's running time now, the clock the
-    /// microphone's sound is stamped with; the first frame becomes the
+    /// of the picture, in the frame's axes: stabilization). `captured` is
+    /// when the camera took it, on any steady clock in nanoseconds: the
+    /// frames keep their distances (see [`frame_time`]). The timestamp is
+    /// in the pipeline clock's running time, the clock the microphone's
+    /// sound is stamped with; the first frame becomes the
     /// file's zero. Frames before the pipeline runs, or after stop, are
     /// dropped, and so is a frame the encoder can't keep up with.
     pub fn push_shifted<T: AsRef<[u8]> + Send + 'static>(
         &self,
         data: T,
         shift: (f64, f64),
+        captured: Option<u64>,
     ) -> Result<()> {
         let inner = &self.inner;
         let (input, serial, caps_change) = {
@@ -1154,11 +1179,13 @@ impl Tap {
         let Some(now) = inner.now() else {
             return Ok(()); // not running yet
         };
-        {
+        let now = {
             let mut t = inner.timing.lock().unwrap();
             if t.end.is_some() {
                 return Ok(());
             }
+            let now =
+                gst::ClockTime::from_nseconds(frame_time(&mut t.lag, now.nseconds(), captured));
             if t.first.is_none() {
                 t.first = Some(now);
                 let offset = -(now.nseconds() as i64);
@@ -1179,7 +1206,8 @@ impl Tap {
             }
             t.last = Some(now);
             t.frames += 1;
-        }
+            now
+        };
         {
             let mut feed = inner.feed.lock().unwrap();
             if caps_change {
@@ -1351,6 +1379,23 @@ mod tests {
             scale,
             ..View::default()
         }
+    }
+
+    #[test]
+    fn late_frames_keep_the_time_they_were_taken() {
+        const MS: u64 = 1_000_000;
+        let mut lag = None;
+        let mut time = |now, captured| frame_time(&mut lag, now * MS, captured) / MS;
+        // The first frame was late itself, the second shows it.
+        assert_eq!(time(1050, Some(7000 * MS)), 1050);
+        assert_eq!(time(1070, Some(7033 * MS)), 1070);
+        assert_eq!(time(1137, Some(7066 * MS)), 1103);
+        assert_eq!(time(1138, Some(7100 * MS)), 1137);
+        // Another clock, and none at all.
+        assert_eq!(time(1200, Some(90 * MS)), 1200);
+        assert_eq!(time(1233, Some(123 * MS)), 1233);
+        assert_eq!(time(1300, Some(0)), 1300);
+        assert_eq!(time(1300, None), 1300);
     }
 
     #[test]
@@ -1741,7 +1786,7 @@ mod tests {
                     .collect();
                 // Stabilization moves the crop a little each frame.
                 let wobble = if i % 2 == 0 { 0.02 } else { -0.02 };
-                tap.push_shifted(frame, (wobble, -wobble)).unwrap();
+                tap.push_shifted(frame, (wobble, -wobble), None).unwrap();
             } else {
                 // Another camera from frame 25: a 16:9 frame mounted the
                 // other way up, unpadded, covering 74 % of its picture's
