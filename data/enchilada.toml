@@ -16,17 +16,23 @@
 #   adjust the sizes; the app uses what it gets.
 # beside_buffers: the preview goes on while the ISP works on a photo's raw
 #   images; 12 frames are 400 ms.
+# focus_wait_ms: the first scan after the start of the camera takes about
+#   2.2 s, as it waits for a steady exposure. A photo comes as soon as the
+#   scan is done.
 # video: 16:9 of the IMX519's binned mode over its whole width, and of the
 #   other two sensors, scaled by the ISP.
 # video_60: the IMX519's binned mode gives 30 frames a second. Its 1080p
 #   mode gives 60 and reads the middle 3840x2160 pixels, so the picture is
 #   1.2 times tighter. The other two sensors have no mode above 30.
 # zoom: the IMX376K's field of view relative to the IMX519's: 1.07, a
-#   little narrower, so it is the tele lens of the ladder. Measured on raw
+#   little narrower, so its role is the tele lens. Measured on raw
 #   frames of both binned modes of the same scene (a few centimeters
 #   away), the IMX519's frame scaled into the IMX376K's until their edges
 #   match best; the sensor
 #   widths (5.68 mm against 5.18 mm) give 1.10 for equal focal lengths.
+# on_ladder: false for the IMX376K. At the same zoom, a crop of the IMX519's
+#   photo has got 1.7 times as many pixels in each direction, so the zoom
+#   stays on the main camera, and the IMX376K comes from the lens menu.
 # autofocus: true for both back cameras.
 # metering: center. The whole frame is metered with more weight on its
 #   center, as the calibration of the exposure of these cameras expects.
@@ -49,6 +55,7 @@ device = "enchilada"
 max_zoom = 8.0
 metering = "center"
 beside_buffers = 12
+focus_wait_ms = 2500
 exif_orientation = true
 jpeg_encoder = "qcom-jpeg-enc"
 video_encoder = "qcom-venus-encoder"
@@ -73,6 +80,7 @@ role = "tele"
 name = "Tele"
 id = "/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10" # Sony IMX376K
 zoom = 1.07
+on_ladder = false
 preview = [1440, 1080]
 still = [2592, 1940]
 video = [1920, 1080]

@@ -267,10 +267,21 @@ impl Side {
         Side::of(table, table.ladder(facing), table.max_zoom(facing))
     }
 
-    /// The macro lens alone, zoomed digitally.
-    fn macro_lens(table: &LensTable) -> Option<Side> {
-        let lens = table.by_role(Role::Macro)?;
-        Side::of(table, vec![lens], crate::lens::MACRO_MAX_ZOOM)
+    /// A lens beside the ladder, alone and zoomed digitally.
+    fn apart(table: &LensTable, lens: usize) -> Option<Side> {
+        let max_zoom = match table.get(lens).role {
+            Role::Macro => crate::lens::MACRO_MAX_ZOOM,
+            _ => table.max_zoom(Facing::Back),
+        };
+        Side::of(table, vec![lens], max_zoom)
+    }
+
+    fn all_apart(table: &LensTable) -> Vec<Side> {
+        table
+            .apart()
+            .into_iter()
+            .filter_map(|lens| Side::apart(table, lens))
+            .collect()
     }
 
     fn of(table: &LensTable, lenses: Vec<usize>, max_zoom: f64) -> Option<Side> {
@@ -339,10 +350,10 @@ pub struct Controller {
     opts: Options,
     back: Option<Side>,
     front: Option<Side>,
-    /// The back side's macro lens, outside its zoom ladder.
-    macro_side: Option<Side>,
-    /// The macro lens streams for the back side.
-    macro_on: bool,
+    /// The back side's lenses beside its zoom ladder, the macro lens last.
+    apart: Vec<Side>,
+    /// The one of them that streams for the back side.
+    apart_on: Option<usize>,
     facing: Facing,
     switch: SwitchController,
     capture: CaptureController,
@@ -400,11 +411,8 @@ impl Controller {
         let table = spec.resolve(cameras);
         let mut back = Side::new(&table, Facing::Back);
         let mut front = Side::new(&table, Facing::Front);
-        let mut macro_side = Side::macro_lens(&table);
-        for s in [&mut back, &mut front, &mut macro_side]
-            .into_iter()
-            .flatten()
-        {
+        let mut apart = Side::all_apart(&table);
+        for s in back.iter_mut().chain(&mut front).chain(&mut apart) {
             s.planner.set_hold_lens(opts.hold_lens);
         }
         // The back camera, unless there's only a front one.
@@ -413,16 +421,18 @@ impl Controller {
         } else {
             Facing::Front
         };
+        let mut capture = CaptureController::new();
+        capture.set_focus_wait(table.focus_wait());
         Controller {
             table,
             opts,
             back,
             front,
-            macro_side,
-            macro_on: false,
+            apart,
+            apart_on: None,
             facing,
             switch: SwitchController::new(),
-            capture: CaptureController::new(),
+            capture,
             focus: FocusController::new(),
             exposure: Exposure::new(),
             last_meta: None,
@@ -484,15 +494,25 @@ impl Controller {
         let table = spec.resolve(cameras);
         self.back = Side::new(&table, Facing::Back);
         self.front = Side::new(&table, Facing::Front);
-        self.macro_side = Side::macro_lens(&table);
+        let chosen = self
+            .apart_on
+            .map(|i| self.table.get(self.apart[i].planned()).id.clone());
+        self.apart = Side::all_apart(&table);
+        self.apart_on = chosen.and_then(|id| {
+            self.apart
+                .iter()
+                .position(|s| table.get(s.planned()).id == id)
+        });
         let hold = self.opts.hold_lens;
-        for s in [&mut self.back, &mut self.front, &mut self.macro_side]
-            .into_iter()
-            .flatten()
+        for s in self
+            .back
+            .iter_mut()
+            .chain(&mut self.front)
+            .chain(&mut self.apart)
         {
             s.planner.set_hold_lens(hold);
         }
-        self.macro_on &= self.macro_side.is_some();
+        self.capture.set_focus_wait(table.focus_wait());
         self.table = table;
         let table = &self.table;
         self.switch.remap(|id| table.index_of(id));
@@ -517,18 +537,31 @@ impl Controller {
         out
     }
 
+    /// The macro lens among the lenses beside the ladder.
+    fn macro_lens(&self) -> Option<usize> {
+        self.apart.iter().position(|s| s.roles[0] == Role::Macro)
+    }
+
+    fn macro_on(&self) -> bool {
+        self.apart_on.is_some() && self.apart_on == self.macro_lens()
+    }
+
     fn side(&self) -> Option<&Side> {
         match self.facing {
-            Facing::Back if self.macro_on => self.macro_side.as_ref(),
-            Facing::Back => self.back.as_ref(),
+            Facing::Back => match self.apart_on {
+                Some(i) => self.apart.get(i),
+                None => self.back.as_ref(),
+            },
             Facing::Front => self.front.as_ref(),
         }
     }
 
     fn side_mut(&mut self) -> Option<&mut Side> {
         match self.facing {
-            Facing::Back if self.macro_on => self.macro_side.as_mut(),
-            Facing::Back => self.back.as_mut(),
+            Facing::Back => match self.apart_on {
+                Some(i) => self.apart.get_mut(i),
+                None => self.back.as_mut(),
+            },
             Facing::Front => self.front.as_mut(),
         }
     }
@@ -543,7 +576,7 @@ impl Controller {
             })
             .unwrap_or((1.0, 1.0, 1.0));
         let presets = match self.facing {
-            Facing::Back if self.macro_on => &MACRO_PRESETS[..],
+            Facing::Back if self.macro_on() => &MACRO_PRESETS[..],
             Facing::Back => &BACK_PRESETS[..],
             Facing::Front => &FRONT_PRESETS[..],
         };
@@ -560,7 +593,7 @@ impl Controller {
             zoom_ceiling: side.map(|s| s.planner.ceiling()).unwrap_or(max_zoom),
             // The macro lens is off the ladder: its own view is its 1×.
             zoom_unit: side
-                .filter(|_| self.facing == Facing::Back && self.macro_on)
+                .filter(|_| self.facing == Facing::Back && self.macro_on())
                 .map(|s| self.table.get(s.planned()).zoom)
                 .unwrap_or(1.0),
             lens_role: lens.map(|l| l.role),
@@ -569,8 +602,8 @@ impl Controller {
             capturing: self.busy(),
             stalled: self.stalled,
             can_flip: self.back.is_some() && self.front.is_some(),
-            can_macro: self.facing == Facing::Back && self.macro_side.is_some(),
-            macro_on: self.facing == Facing::Back && self.macro_on,
+            can_macro: self.facing == Facing::Back && self.macro_lens().is_some(),
+            macro_on: self.facing == Facing::Back && self.macro_on(),
             last_switch: self.switch.last_switch_time(),
             exposure: self.exposure_view(),
             focus: self.focus.indicator(),
@@ -586,21 +619,18 @@ impl Controller {
         }
     }
 
-    /// The back's lenses: the zoom ladder's, widest first, then the macro
-    /// lens. None on the front side, nor for a back with a single lens.
+    /// The back's lenses: the zoom ladder's, widest first, then the ones
+    /// beside it, the macro lens last. None on the front side, nor for a back with a single lens.
     fn lens_choices(&self) -> Vec<LensChoice> {
         let Some(back) = self.back.as_ref().filter(|_| self.facing == Facing::Back) else {
             return Vec::new();
         };
-        let chosen = if self.macro_on {
-            self.macro_side.as_ref().map(|s| s.planned())
-        } else {
-            Some(back.planned())
+        let chosen = match self.apart_on {
+            Some(i) => self.apart[i].planned(),
+            None => back.planned(),
         };
         let mut lenses: Vec<usize> = back.lenses.clone();
-        if let Some(m) = &self.macro_side {
-            lenses.extend(&m.lenses);
-        }
+        lenses.extend(self.apart.iter().map(|s| s.planned()));
         if lenses.len() < 2 {
             return Vec::new();
         }
@@ -609,7 +639,7 @@ impl Controller {
             .map(|lens| LensChoice {
                 lens,
                 role: self.table.get(lens).role,
-                active: Some(lens) == chosen,
+                active: lens == chosen,
             })
             .collect()
     }
@@ -646,7 +676,7 @@ impl Controller {
             });
         }
         let chosen = side.planned();
-        let shown = self.facing == Facing::Front || !self.macro_on;
+        let shown = self.facing == Facing::Front || self.apart_on.is_none();
         if shown {
             let zoom = side.planner.zoom();
             let active = buttons
@@ -752,7 +782,7 @@ impl Controller {
         let Some(side) = self.side() else {
             return Some(t);
         };
-        // A lens of another side (or the macro lens beside the ladder)
+        // A lens of another side (or one beside the ladder)
         // shows its whole view.
         if !side.lenses.contains(&i) {
             return Some(t);
@@ -954,31 +984,31 @@ impl Controller {
         out
     }
 
-    /// A button of the lens row: its lens at its zoom, leaving the macro
-    /// lens if that is on.
+    /// A button of the lens row: its lens at its zoom, leaving a lens
+    /// beside the ladder if that is on.
     pub fn press_zoom_button(&mut self, zoom: f64, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
         if self.capture.is_busy() {
             return out;
         }
-        let left_macro = self.facing == Facing::Back && self.macro_on && !self.recording;
-        if left_macro {
-            self.macro_on = false;
+        let left = self.facing == Facing::Back && self.apart_on.is_some() && !self.recording;
+        if left {
+            self.apart_on = None;
             self.focus.reset();
             self.last_meta = None;
         }
         let changed = self
             .side_mut()
             .and_then(|s| s.planner.set(zoom, ZoomSource::Preset, now));
-        if changed.is_some() || left_macro {
+        if changed.is_some() || left {
             self.request_preview(now, &mut out);
         }
         out
     }
 
     /// Choose a back lens from the lens menu ([`ViewState::lenses`]): it
-    /// opens at its own view. The macro lens can't be chosen or left while
-    /// recording; nor can any lens while taking a photo. Choosing the lens
+    /// opens at its own view. A lens beside the zoom ladder can't be chosen or
+    /// left while recording; nor can any lens while taking a photo. Choosing the lens
     /// in use does nothing. The lens opens at its own view (or the least
     /// zoom the lens table gives it).
     pub fn choose_lens(&mut self, lens: usize, now: Instant) -> Vec<Output> {
@@ -989,12 +1019,12 @@ impl Controller {
         if choice.active || self.busy() {
             return out;
         }
-        let to_macro = choice.role == Role::Macro;
-        if self.recording && (to_macro || self.macro_on) {
+        let apart = self.apart.iter().position(|s| s.planned() == choice.lens);
+        if self.recording && (apart.is_some() || self.apart_on.is_some()) {
             return out;
         }
-        if to_macro != self.macro_on {
-            self.macro_on = to_macro;
+        if apart != self.apart_on {
+            self.apart_on = apart;
             // Another lens, nothing to carry over from the old one's focus.
             self.focus.reset();
             self.last_meta = None;
@@ -1015,9 +1045,11 @@ impl Controller {
         let mut out = Vec::new();
         self.opts.hold_lens = on;
         let mut changed = false;
-        for s in [&mut self.back, &mut self.front, &mut self.macro_side]
-            .into_iter()
-            .flatten()
+        for s in self
+            .back
+            .iter_mut()
+            .chain(&mut self.front)
+            .chain(&mut self.apart)
         {
             changed |= s.planner.set_hold_lens(on).is_some();
         }
@@ -1129,7 +1161,8 @@ impl Controller {
         let before = back.lens();
         back.fallback = want;
         let after = back.lens();
-        if self.facing == Facing::Back && !self.macro_on && before != after && !self.busy() {
+        if self.facing == Facing::Back && self.apart_on.is_none() && before != after && !self.busy()
+        {
             self.request_preview(now, out);
         }
     }
@@ -1448,7 +1481,7 @@ impl Controller {
             Facing::Front => Facing::Back,
         };
         // The back side comes back with its zoom ladder.
-        self.macro_on = false;
+        self.apart_on = None;
         // Exposure doesn't carry between the two sides.
         self.last_meta = None;
         self.request_preview(now, &mut out);
@@ -1461,11 +1494,13 @@ impl Controller {
     /// recording or taking a photo, nor on the front side.
     pub fn toggle_macro(&mut self, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
-        if self.recording || self.busy() || self.facing != Facing::Back || self.macro_side.is_none()
-        {
+        let Some(lens) = self.macro_lens() else {
+            return out;
+        };
+        if self.recording || self.busy() || self.facing != Facing::Back {
             return out;
         }
-        self.macro_on = !self.macro_on;
+        self.apart_on = (!self.macro_on()).then_some(lens);
         // Another lens, nothing to carry over from the old one's focus.
         self.focus.reset();
         self.last_meta = None;
@@ -2081,7 +2116,7 @@ impl Controller {
         out: &mut Vec<Output>,
     ) {
         if self.facing != Facing::Back
-            || self.macro_on
+            || self.apart_on.is_some()
             || self.recording
             || self.busy()
             || self.switch.is_switching()
@@ -3539,6 +3574,40 @@ still = [2592, 1940]
         let (_, cam, _) = start_of(&c.toggle_macro(now));
         assert_eq!(cam, "uw");
         assert!(!c.view().macro_on);
+    }
+
+    #[test]
+    fn a_lens_beside_the_ladder_streams_only_when_chosen() {
+        let now = Instant::now();
+        let table = TableSpec::parse(
+            &SPEC.replace("role = \"tele\"", "role = \"tele\"\non_ladder = false"),
+        );
+        let mut c = Controller::new(&table.unwrap(), &cameras(), Options::default());
+        open(&mut c, now);
+        // The zoom stays on the main camera.
+        assert!(commands(&c.set_zoom(8.0, ZoomSource::Preset, now)).is_empty());
+        assert_eq!(c.view().lens_role, Some(Role::Main));
+        let tele = c
+            .view()
+            .lenses
+            .iter()
+            .find(|l| l.role == Role::Tele)
+            .copied();
+        let (g, cam, _) = start_of(&c.choose_lens(tele.expect("in the menu").lens, now));
+        assert_eq!(cam, "tele");
+        c.on_event(started(g, "tele"), now);
+        c.on_event(frame(g, "tele", 10_000), now);
+        let v = c.view();
+        assert!(!v.macro_on && !v.can_macro);
+        // Shown relative to the main camera, no button of the row is its own.
+        assert_eq!(v.zoom_unit, 1.0);
+        assert!(v.buttons.iter().all(|b| !b.active && b.role != Role::Tele));
+        assert!(v.lenses.iter().all(|l| l.active == (l.role == Role::Tele)));
+        // Zooming out ends at its own view, a button leaves it.
+        assert!(commands(&c.set_zoom(1.0, ZoomSource::Gesture, now)).is_empty());
+        assert_eq!(c.view().zoom, v.min_zoom);
+        let (_, cam, _) = start_of(&c.press_zoom_button(1.0, now));
+        assert_eq!(cam, "main");
     }
 
     #[test]

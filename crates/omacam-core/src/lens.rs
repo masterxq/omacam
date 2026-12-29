@@ -7,10 +7,12 @@
 //! front camera the selfie one, at the library's default mode.
 
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Deserialize;
 
 use crate::backend::{CameraInfo, Caps, Location, Size};
+use crate::capture::FOCUS_WAIT;
 use crate::flash::{FlashSpec, Led};
 
 /// What a camera does in the app.
@@ -71,6 +73,10 @@ pub struct Lens {
     /// table's `max_zoom` for the whole side reaches).
     pub min_zoom: f64,
     pub max_zoom: Option<f64>,
+    /// The zoom switches to this lens by itself. False, it streams only when
+    /// it's chosen from the lens menu, and is zoomed alone then. (Never for
+    /// the macro lens.)
+    pub on_ladder: bool,
     /// Table says it focuses, and the camera has autofocus.
     pub autofocus: bool,
     pub af_windows: bool,
@@ -192,6 +198,9 @@ struct TableFile {
     /// Preview buffers while a still stream runs beside the preview (see
     /// [`TableSpec::beside_buffers`]).
     beside_buffers: Option<u32>,
+    /// Longest wait of a photo for the autofocus (see
+    /// [`TableSpec::focus_wait`]).
+    focus_wait_ms: Option<u32>,
     /// How the whole frame is metered (see [`TableSpec::metering`]).
     #[serde(default)]
     metering: Metering,
@@ -243,6 +252,8 @@ struct LensEntry {
     /// Zoom limits relative to the lens's own view.
     min_zoom: Option<f64>,
     max_zoom: Option<f64>,
+    /// See [`Lens::on_ladder`]; true when left out.
+    on_ladder: Option<bool>,
     #[serde(default)]
     autofocus: bool,
     #[serde(default)]
@@ -288,6 +299,7 @@ pub struct TableSpec {
     max_zoom: f64,
     bursts: bool,
     beside_buffers: Option<u32>,
+    focus_wait: Duration,
     metering: Metering,
     exif_orientation: bool,
     jpeg_encoder: Option<String>,
@@ -406,6 +418,9 @@ impl TableSpec {
             max_zoom,
             bursts: file.bursts.unwrap_or(true),
             beside_buffers: file.beside_buffers,
+            focus_wait: file
+                .focus_wait_ms
+                .map_or(FOCUS_WAIT, |ms| Duration::from_millis(ms.into())),
             metering: file.metering,
             exif_orientation: file.exif_orientation,
             jpeg_encoder: file.jpeg_encoder.filter(|n| !n.is_empty()),
@@ -460,6 +475,7 @@ impl TableSpec {
             max_zoom: DEFAULT_MAX_ZOOM,
             bursts: true,
             beside_buffers: None,
+            focus_wait: FOCUS_WAIT,
             metering: Metering::default(),
             exif_orientation: false,
             jpeg_encoder: None,
@@ -485,6 +501,13 @@ impl TableSpec {
     /// app's usual number when left out.
     pub fn beside_buffers(&self) -> Option<u32> {
         self.beside_buffers
+    }
+
+    /// The longest a photo waits for a scan of the autofocus: a camera whose
+    /// first scan after its start takes longer than [`FOCUS_WAIT`] says so
+    /// (`focus_wait_ms`). The photo is taken as soon as the scan is done.
+    pub fn focus_wait(&self) -> Duration {
+        self.focus_wait
     }
 
     /// Whether a photo keeps the frame's pixels as the camera gave them
@@ -554,6 +577,7 @@ impl TableSpec {
                     }),
                     min_zoom: e.min_zoom.unwrap_or(1.0),
                     max_zoom: e.max_zoom,
+                    on_ladder: e.role != Role::Macro && e.on_ladder.unwrap_or(true),
                     autofocus: e.autofocus && cam.autofocus,
                     af_windows: cam.af_windows,
                     crop_maximum: cam.crop_maximum,
@@ -598,6 +622,7 @@ impl TableSpec {
                 video_60: None,
                 min_zoom: 1.0,
                 max_zoom: None,
+                on_ladder: true,
                 autofocus: cam.autofocus,
                 af_windows: cam.af_windows,
                 crop_maximum: cam.crop_maximum,
@@ -615,6 +640,7 @@ impl TableSpec {
             max_zoom: self.max_zoom,
             bursts: self.bursts,
             beside_buffers: self.beside_buffers,
+            focus_wait: self.focus_wait,
             flash: self.flash.clone(),
         }
     }
@@ -627,6 +653,7 @@ pub struct LensTable {
     max_zoom: f64,
     bursts: bool,
     beside_buffers: Option<u32>,
+    focus_wait: Duration,
     flash: FlashSpec,
 }
 
@@ -659,13 +686,22 @@ impl LensTable {
     }
 
     /// The lenses of one side, ordered by zoom: the indices into
-    /// [`LensTable::lenses`]. The macro lens isn't on it.
+    /// [`LensTable::lenses`].
     pub fn ladder(&self, facing: Facing) -> Vec<usize> {
         let mut idx: Vec<usize> = (0..self.lenses.len())
-            .filter(|&i| self.lenses[i].role != Role::Macro)
+            .filter(|&i| self.lenses[i].on_ladder)
             .filter(|&i| (self.lenses[i].role == Role::Front) == (facing == Facing::Front))
             .collect();
         idx.sort_by(|&a, &b| self.lenses[a].zoom.total_cmp(&self.lenses[b].zoom));
+        idx
+    }
+
+    /// The back's lenses beside the ladder, the macro lens last.
+    pub fn apart(&self) -> Vec<usize> {
+        let mut idx: Vec<usize> = (0..self.lenses.len())
+            .filter(|&i| !self.lenses[i].on_ladder && self.lenses[i].role != Role::Front)
+            .collect();
+        idx.sort_by_key(|&i| self.lenses[i].role == Role::Macro);
         idx
     }
 
@@ -685,6 +721,11 @@ impl LensTable {
     /// ([`TableSpec::beside_buffers`]).
     pub fn beside_buffers(&self) -> Option<u32> {
         self.beside_buffers
+    }
+
+    /// How long a photo waits for the autofocus ([`TableSpec::focus_wait`]).
+    pub fn focus_wait(&self) -> Duration {
+        self.focus_wait
     }
 
     /// The flash LED ([`TableSpec::flash`]).
@@ -822,9 +863,13 @@ mod tests {
         let main = t.get(t.by_role(Role::Main).expect("main"));
         assert_eq!(main.id, "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a");
         assert!(main.autofocus);
-        let back = t.ladder(Facing::Back);
-        assert_eq!(back.len(), 2, "both back cameras are on the ladder");
-        assert!(back.iter().all(|&i| t.get(i).autofocus));
+        let main = t.by_role(Role::Main).expect("main");
+        let tele = t.by_role(Role::Tele).expect("tele");
+        assert_eq!(t.ladder(Facing::Back), vec![main], "the zoom stays on main");
+        assert_eq!(t.apart(), vec![tele]);
+        assert!([main, tele].iter().all(|&i| t.get(i).autofocus));
+        assert_eq!(t.focus_wait(), Duration::from_millis(2500));
+        assert_eq!(TableSpec::lisbon().focus_wait(), FOCUS_WAIT);
         let front = t.get(t.by_role(Role::Front).expect("front"));
         assert!(front.mirror && !front.autofocus);
         assert_eq!(front.still, Some(Size::new(2304, 1728)));

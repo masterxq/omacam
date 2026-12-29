@@ -47,7 +47,8 @@ use crate::backend::{AeState, AfState, Controls, FlashStep, FrameMeta};
 /// Longest wait for autofocus to finish before taking the picture anyway:
 /// a contrast scan of the Moto G60s's main camera took 15-25 frames
 /// (0.5-0.8 s at 30 fps), and its autofocus says Scanning from the start
-/// and from a change of scene until the lens stands at the result.
+/// and from a change of scene until the lens stands at the result. The lens
+/// table can say more (`focus_wait_ms`).
 pub const FOCUS_WAIT: Duration = Duration::from_millis(1200);
 /// Longest wait for the auto-exposure to stop searching in beside mode
 /// (it may search in small steps for a while; its result is the
@@ -241,6 +242,8 @@ pub struct CaptureController {
     burst: Option<BurstSpec>,
     /// The camera's own flash fires for this photo.
     flash: bool,
+    /// Longest wait for the autofocus (the lens table's).
+    focus_wait: Duration,
 }
 
 impl Default for CaptureController {
@@ -271,7 +274,13 @@ impl CaptureController {
             last_still: None,
             burst: None,
             flash: false,
+            focus_wait: FOCUS_WAIT,
         }
+    }
+
+    /// How long a photo waits for the autofocus at most.
+    pub fn set_focus_wait(&mut self, wait: Duration) {
+        self.focus_wait = wait;
     }
 
     pub fn is_busy(&self) -> bool {
@@ -363,7 +372,7 @@ impl CaptureController {
                     self.capture_beside(last, now)
                 } else {
                     self.state = State::BesideWait {
-                        deadline: now + FOCUS_WAIT,
+                        deadline: now + self.focus_wait,
                         exposure_deadline: now + EXPOSURE_WAIT,
                         autofocus,
                     };
@@ -374,7 +383,7 @@ impl CaptureController {
                 let scanning = last.and_then(|m| m.af_state) == Some(AfState::Scanning);
                 if autofocus && scanning {
                     self.state = State::WaitFocus {
-                        deadline: now + FOCUS_WAIT,
+                        deadline: now + self.focus_wait,
                     };
                     Step::Nothing
                 } else {
