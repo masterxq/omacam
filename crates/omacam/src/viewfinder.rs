@@ -402,15 +402,13 @@ fn draw_corners(snapshot: &gtk::Snapshot, center: (f32, f32), half: f32, color: 
 /// its coverage of the picture gives it; `flipped`, all of it turned
 /// half round about the rectangle's middle.
 ///
-/// The frame goes in as a texture scale node with linear filtering, in
-/// units of screen pixels. GTK's renderer draws such a node, when it is
-/// turned or not at a scale of exactly 1, into an offscreen of its size
-/// in its own units, and puts that on the screen: in logical pixels the
-/// picture showed at a third of the resolution of a 2.6x screen, in
-/// steps of three screen pixels. In screen pixels the offscreen has the
-/// screen's resolution. A plain texture node would be sampled straight
-/// to the screen, but GTK makes mipmaps for one that is shrunk more than
-/// twofold, a copy of every camera frame that cuts the frame rate.
+/// A plain texture node is sampled straight to the screen. GTK makes
+/// mipmaps for one that is shrunk more than twofold, a copy of every camera
+/// frame that cuts the frame rate; such a frame goes in as a texture scale
+/// node with linear filtering. GTK draws that one, when it is turned or not
+/// at a scale of exactly 1, into an offscreen of its size in its own units
+/// (new memory for every frame), and puts that on the screen: the units are
+/// screen pixels here, so that the offscreen has the screen's resolution.
 fn draw_frame(
     snapshot: &gtk::Snapshot,
     rect: &graphene::Rect,
@@ -447,11 +445,12 @@ fn draw_frame(
     let k = (screen_scale * zoom).max(1e-3);
     snapshot.scale(1.0 / k, 1.0 / k);
     let (dw, dh) = (tw * s * k, th * s * k);
-    snapshot.append_scaled_texture(
-        tex,
-        gsk::ScalingFilter::Linear,
-        &graphene::Rect::new(-dw / 2.0, -dh / 2.0, dw, dh),
-    );
+    let area = graphene::Rect::new(-dw / 2.0, -dh / 2.0, dw, dh);
+    if tw <= 2.0 * dw && th <= 2.0 * dh {
+        snapshot.append_texture(tex, &area);
+    } else {
+        snapshot.append_scaled_texture(tex, gsk::ScalingFilter::Linear, &area);
+    }
     snapshot.restore();
 }
 

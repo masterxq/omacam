@@ -2,6 +2,7 @@ omacam (0.3.7) UNRELEASED; urgency=medium
 
   * Record at 60 fps also when video is chosen before the camera has started.
   * Show the camera's own buffers in the photo viewfinder of the OnePlus 6.
+  * Draw the viewfinder without an offscreen image for each frame.
 
  -- masterxq <masterxq@users.noreply.github.com>  Tue, 29 Dec 2026 16:30:00 +0100
 
