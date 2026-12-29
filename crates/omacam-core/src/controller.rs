@@ -2176,6 +2176,25 @@ impl Controller {
                     self.switch.amend(generation, |t| t.still_beside = false);
                 }
                 self.run(actions, &mut out);
+                // The first start of a camera is asked for before its frame
+                // durations are known, and the mode may have changed since.
+                if let Some((g, t)) = self.switch.streaming() {
+                    let asked = t.controls.frame_duration_us;
+                    let wanted = self.frame_duration_for(camera, t.purpose);
+                    if g == generation
+                        && t.purpose == Purpose::Preview
+                        && wanted.is_some()
+                        && wanted != asked
+                    {
+                        out.push(Output::Backend(Command::SetControls {
+                            generation,
+                            controls: crate::backend::Controls {
+                                frame_duration_us: wanted,
+                                ..Default::default()
+                            },
+                        }));
+                    }
+                }
             }
             Event::Stopped { generation } => {
                 let actions = self.switch.on_stopped(generation);
@@ -3052,6 +3071,46 @@ mirror = true
             duration(&c.set_mode(Mode::Photo, now)),
             Some((33_333, 200_000))
         );
+    }
+
+    #[test]
+    fn a_mode_change_before_the_first_start_still_sets_the_frame_rate() {
+        let now = Instant::now();
+        let mut c = Controller::new(
+            &spec(),
+            &cameras(),
+            Options {
+                video_fps: 60,
+                ..Options::default()
+            },
+        );
+        let sixty = |g| {
+            let mut e = started(g, "main");
+            if let Event::Started {
+                max_fps, min_fps, ..
+            } = &mut e
+            {
+                *max_fps = Some(60.0);
+                *min_fps = Some(5.0);
+            }
+            e
+        };
+        let (g, _, _) = start_of(&c.resume(now));
+        c.set_mode(Mode::Video, now);
+        // The video stream was asked for before the first start said what
+        // the camera can do.
+        let (g, _, _) = start_of(&c.on_event(sixty(g), now));
+        let out = c.on_event(sixty(g), now);
+        match commands(&out).as_slice() {
+            [Command::SetControls {
+                generation,
+                controls,
+            }] => {
+                assert_eq!(*generation, g);
+                assert_eq!(controls.frame_duration_us, Some((16_667, 16_667)));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
