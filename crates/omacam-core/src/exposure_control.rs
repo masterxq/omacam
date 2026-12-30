@@ -127,6 +127,7 @@ impl Exposure {
             ae_hold,
             af_hold: self.lock.is_some_and(|l| l.af_pause) && caps.af_pause && lens.is_auto(),
             spot: self.spot && caps.ae_metering,
+            center_weighted: caps.center_weighted,
         }
     }
 
@@ -300,8 +301,10 @@ mod tests {
             lens_position: Some((0.0, 1.0)),
             ae_enable: false,
             ae_metering: false,
+            center_weighted: false,
             af_pause: false,
             color_gains: None,
+            flash: false,
         }
     }
 
@@ -318,8 +321,10 @@ mod tests {
             lens_position: Some((0.0, 1.0)),
             ae_enable: true,
             ae_metering: true,
+            center_weighted: false,
             af_pause: true,
             color_gains: Some((0.25, 4.0)),
+            flash: false,
         }
     }
 

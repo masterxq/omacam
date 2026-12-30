@@ -18,6 +18,12 @@
 //! through photos and goes out when the app is put away, on the front
 //! camera, and when the camera fails.
 //!
+//! A camera may have a flash of its own ([`crate::backend::Caps::flash`]):
+//! then the camera library ties the strobe to a frame, and works out the
+//! exposure and the white balance for it. The controller asks it to measure
+//! the scene ([`FlashMeasure`] is that wait) and to fire for the photo, and
+//! leaves the LED alone, except as a torch.
+//!
 //! How warm the LED may get is the kernel's business (the LED as a
 //! cooling device): it may dim the LED or put it out on its own, and the
 //! app doesn't fight it.
@@ -193,6 +199,64 @@ impl FlashSpec {
     pub fn auto_fires(&self, last: Option<&FrameMeta>) -> bool {
         last.and_then(FlashSpec::demand)
             .is_some_and(|d| d > self.auto_above)
+    }
+}
+
+/// The longest measurement of a camera with a flash of its own: a focus
+/// scan in the dark takes the most of it, at the lowest frame rates. The
+/// flash fires after that all the same, the camera keeps what it measured.
+pub const FLASH_MEASURE_MAX: Duration = Duration::from_millis(7000);
+/// A measurement that hasn't begun by then won't.
+pub const FLASH_MEASURE_SEEN: Duration = Duration::from_millis(1500);
+
+/// The measurement of a camera with a flash of its own before the photo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlashMeasure {
+    asked: Instant,
+    seen: bool,
+}
+
+/// How the measurement goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashMeasureStep {
+    Wait,
+    /// The camera is ready to fire.
+    Ready,
+    /// It never began: the photo without the flash.
+    GaveUp,
+}
+
+impl FlashMeasure {
+    pub fn new(now: Instant) -> FlashMeasure {
+        FlashMeasure {
+            asked: now,
+            seen: false,
+        }
+    }
+
+    /// A preview frame after the measurement was asked for.
+    pub fn on_frame(&mut self, meta: &FrameMeta, now: Instant) -> FlashMeasureStep {
+        let measuring = meta.flash.is_some_and(|f| f.measuring);
+        if self.seen && !measuring {
+            return FlashMeasureStep::Ready;
+        }
+        self.seen |= measuring;
+        self.tick(now)
+    }
+
+    pub fn tick(&self, now: Instant) -> FlashMeasureStep {
+        let elapsed = self.elapsed(now);
+        if self.seen && elapsed >= FLASH_MEASURE_MAX {
+            FlashMeasureStep::Ready
+        } else if !self.seen && elapsed >= FLASH_MEASURE_SEEN {
+            FlashMeasureStep::GaveUp
+        } else {
+            FlashMeasureStep::Wait
+        }
+    }
+
+    pub fn elapsed(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.asked)
     }
 }
 
@@ -480,6 +544,34 @@ mod tests {
             color_gains: gains,
             ..FrameMeta::default()
         }
+    }
+
+    #[test]
+    fn a_camera_with_its_own_flash_measures_first() {
+        let now = Instant::now();
+        let at = |ms: u64| now + Duration::from_millis(ms);
+        let frame = |measuring| FrameMeta {
+            flash: Some(crate::backend::FlashMeta {
+                measuring,
+                ..Default::default()
+            }),
+            ..FrameMeta::default()
+        };
+        // The frames in flight don't know of it yet.
+        let mut m = FlashMeasure::new(now);
+        assert_eq!(m.on_frame(&frame(false), at(30)), FlashMeasureStep::Wait);
+        assert_eq!(m.on_frame(&frame(true), at(60)), FlashMeasureStep::Wait);
+        assert_eq!(m.on_frame(&frame(true), at(2000)), FlashMeasureStep::Wait);
+        assert_eq!(m.on_frame(&frame(false), at(2030)), FlashMeasureStep::Ready);
+        // One that never begins, and one that never ends.
+        let mut m = FlashMeasure::new(now);
+        assert_eq!(
+            m.on_frame(&frame(false), now + FLASH_MEASURE_SEEN),
+            FlashMeasureStep::GaveUp
+        );
+        let mut m = FlashMeasure::new(now);
+        assert_eq!(m.on_frame(&frame(true), at(60)), FlashMeasureStep::Wait);
+        assert_eq!(m.tick(now + FLASH_MEASURE_MAX), FlashMeasureStep::Ready);
     }
 
     #[test]

@@ -13,6 +13,7 @@
 //! - [`flash`]: the flash LED, for photos and as a torch.
 //! - [`lowlight`]: the low-light fallback from the telephoto to the main.
 //! - [`exposure`]: carrying exposure from one camera to the next.
+//! - [`stall`]: noticing a stream that gives no pictures.
 //! - [`stabilize`]: video stabilization from the gyroscope.
 //! - [`controller`]: ties them together; the UI feeds it input and backend
 //!   events and sends the commands it returns to the backend.
@@ -30,6 +31,7 @@ pub mod lowlight;
 pub mod orientation;
 pub mod pixels;
 pub mod stabilize;
+pub mod stall;
 pub mod switch;
 pub mod zoom;
 

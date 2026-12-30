@@ -25,14 +25,15 @@
 //! next request: the preview runs on, at its settled exposure and focus.
 //! Where it doesn't, the preview starts alone, as before.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::os::fd::RawFd;
 use std::ptr::NonNull;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use libcamera::camera::ActiveCamera;
+use libcamera::camera::{ActiveCamera, SensorConfiguration};
 use libcamera::camera_manager::CameraManager;
 use libcamera::color_space::{ColorSpace, Range, YcbcrEncoding};
 use libcamera::control::{ControlEntry, ControlInfoMap, ControlList};
@@ -48,8 +49,9 @@ use libcamera::{controls, properties};
 
 use omacam_core::backend::{
     AeState, AfState, Awb, AwbPreset, Backend, CameraInfo, Caps, Command, Controls, Event,
-    EventSink, ExposureSettings, Frame, FrameData, FrameMeta, IspMeta, Location, PixelLayout,
-    Purpose, RawFrame, Rect, ReleaseToken, Setting, Size, StreamRequest, YuvColor,
+    EventSink, ExposureSettings, FlashMeta, FlashStep, Frame, FrameData, FrameMeta, IspMeta,
+    LentBuffer, Location, PixelLayout, Purpose, RawFrame, Rect, ReleaseToken, Setting, Size,
+    StreamRequest, YuvColor,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -100,6 +102,10 @@ impl StartError {
 const POLL_CAMERAS: Duration = Duration::from_secs(2);
 /// How long a stop waits for the UI to give back lent buffers.
 const LENT_WAIT: Duration = Duration::from_millis(300);
+/// The most buffers lent beside their copies at once: the one waiting for
+/// the UI, the one on screen and the two the renderer may still read. More
+/// frames go out as copies alone, so the camera never runs out of buffers.
+const MAX_LENT: usize = 4;
 
 enum Msg {
     Cmd(Command),
@@ -108,6 +114,12 @@ enum Msg {
         removed: Option<String>,
     },
     Completed(Request),
+    /// The preview's buffer of a request came back; the request is still
+    /// with the camera.
+    PreviewDone {
+        generation: u64,
+        cookie: u64,
+    },
     Release {
         generation: u64,
         cookie: u64,
@@ -199,8 +211,11 @@ struct Active {
     /// The camera takes AwbMode (the simple pipeline doesn't, and logs an
     /// error for each request that sets it).
     awb_modes: bool,
-    /// Completed requests lent to the UI (dmabuf mode), by cookie.
+    flash: Option<FlashIds>,
+    /// Completed requests lent to the UI, by cookie.
     lent: HashMap<u64, Request>,
+    /// Lend the buffers of copied NV12 frames too.
+    lend: bool,
     /// Requests that couldn't be queued.
     idle: Vec<Request>,
     /// Controls to put on the next queued request.
@@ -244,6 +259,14 @@ struct StillStream {
     free: Vec<usize>,
     /// Stills asked for and not yet put on a request.
     wanted: u32,
+    /// Requests with a still that the camera has.
+    in_flight: usize,
+    /// The last still came back without a picture.
+    failed: bool,
+    /// Requests whose preview frame went out before they completed.
+    shown: HashSet<u64>,
+    /// The metadata of the last completed request.
+    last_meta: Option<FrameMeta>,
 }
 
 /// The streams a start asks libcamera for, in the order tried.
@@ -324,6 +347,7 @@ impl Worker {
                 }
                 Msg::Cmd(cmd) => self.command(cmd, &rx),
                 Msg::Completed(req) => self.completed(req),
+                Msg::PreviewDone { generation, cookie } => self.preview_done(generation, cookie),
                 Msg::Release { generation, cookie } => self.release(generation, cookie),
             }
         }
@@ -629,8 +653,13 @@ impl Worker {
         } else {
             StreamRole::ViewFinder
         };
+        // Without the sensor mode asked for where the camera refuses it.
+        let tries = plans.into_iter().flat_map(|plan| {
+            let sensor = req.sensor.map(|s| (plan, Some(s)));
+            sensor.into_iter().chain([(plan, None)])
+        });
         let mut chosen = None;
-        for plan in plans {
+        for (plan, sensor) in tries {
             let roles: &[StreamRole] = match plan {
                 Plan::Beside => &[StreamRole::ViewFinder, StreamRole::StillCapture],
                 Plan::Raw => &[main_role, StreamRole::Raw],
@@ -681,6 +710,13 @@ impl Worker {
                     Plan::Single => {}
                 }
             }
+            if let Some(s) = sensor {
+                let mut mode = SensorConfiguration::new();
+                mode.set_bit_depth(10);
+                mode.set_output_size(s.size.width, s.size.height);
+                mode.set_binning(s.binning, s.binning);
+                cfgs.set_sensor_configuration(mode);
+            }
             let status = cfgs.validate();
             tracing::info!(
                 generation,
@@ -688,6 +724,7 @@ impl Worker {
                 purpose = ?req.purpose,
                 ?plan,
                 video = req.video,
+                ?sensor,
                 asked = %size_wanted.map(|s| s.to_string()).unwrap_or_else(|| "default".into()),
                 buffers,
                 status = ?status,
@@ -695,7 +732,7 @@ impl Worker {
                 "configuration validated"
             );
             if status.is_invalid() {
-                if plan == Plan::Single {
+                if plan == Plan::Single && sensor.is_none() {
                     return Err(at("validate")(io::Error::from_raw_os_error(EINVAL)));
                 }
                 continue;
@@ -839,6 +876,10 @@ impl Worker {
                     free: (0..buffers.len()).rev().collect(),
                     buffers,
                     wanted: 0,
+                    in_flight: 0,
+                    failed: false,
+                    shown: HashSet::new(),
+                    last_meta: None,
                 })
             }
             None => None,
@@ -878,17 +919,30 @@ impl Worker {
         cam.on_request_completed(move |req| {
             let _ = me.send(Msg::Completed(req));
         });
+        if still.is_some() {
+            let me = self.me.clone();
+            cam.on_buffer_completed(move |req, done| {
+                if done == stream {
+                    let _ = me.send(Msg::PreviewDone {
+                        generation,
+                        cookie: req.cookie(),
+                    });
+                }
+            });
+        }
 
         let awb_modes = cam
             .controls()
             .find(<controls::AwbMode as ControlEntry>::ID)
             .is_ok();
+        let flash = flash_ids(cam.controls());
         let mut start_controls = ControlList::from_info_map(cam.controls()).unwrap_or_default();
         set_controls(
             &mut start_controls,
             controls,
             self.opts.exposure_hints,
             awb_modes,
+            flash.as_ref(),
         );
         cam.start(Some(&start_controls)).map_err(at("start"))?;
 
@@ -909,7 +963,9 @@ impl Worker {
                 || req.purpose == Purpose::Still
                 || layout.yuv().is_some(),
             awb_modes,
+            flash,
             lent: HashMap::new(),
+            lend: req.lend && matches!(layout, PixelLayout::Nv12(_)),
             idle: Vec::new(),
             pending_controls: None,
             max_fps,
@@ -978,11 +1034,22 @@ impl Worker {
             }
         }
         if let Some(c) = a.pending_controls.take() {
-            set_controls(req.controls_mut(), &c, hints, a.awb_modes);
+            set_controls(req.controls_mut(), &c, hints, a.awb_modes, a.flash.as_ref());
         }
-        if let Err((req, e)) = a.cam.queue_request(req) {
-            tracing::warn!(error = %e, "requeue failed");
-            a.idle.push(req);
+        let carries_still = a
+            .still
+            .as_ref()
+            .is_some_and(|s| req.find_buffer(&s.stream).is_some());
+        match a.cam.queue_request(req) {
+            Ok(()) => {
+                if let Some(st) = a.still.as_mut().filter(|_| carries_still) {
+                    st.in_flight += 1;
+                }
+            }
+            Err((req, e)) => {
+                tracing::warn!(error = %e, "requeue failed");
+                a.idle.push(req);
+            }
         }
     }
 
@@ -993,13 +1060,22 @@ impl Worker {
         if req.status() != RequestStatus::Complete {
             return; // canceled by a stop
         }
-        let meta = frame_meta(&req);
+        let mut meta = frame_meta(&req);
+        meta.flash = a.flash.as_ref().map(|f| f.meta(req.metadata()));
         // A still's buffer: copied out after the preview went on.
         let still = a
             .still
             .as_ref()
             .and_then(|s| req.buffer::<BufRef>(&s.stream))
             .map(|b| b.index);
+        let mut shown = false;
+        if let Some(st) = &mut a.still {
+            shown = st.shown.remove(&req.cookie());
+            if still.is_some() {
+                st.in_flight = st.in_flight.saturating_sub(1);
+            }
+            st.last_meta = Some(meta.clone());
+        }
         let (generation, size, stride, layout) = (a.generation, a.size, a.stride, a.layout);
         let camera = a.camera_id.clone();
         let preview = req.buffer::<BufRef>(&a.stream).map(|b| b.index);
@@ -1008,7 +1084,7 @@ impl Worker {
                 .metadata()
                 .is_some_and(|m| m.status() == FrameMetadataStatus::Success)
         });
-        match preview.filter(|_| ok) {
+        match preview.filter(|_| ok && !shown) {
             None => self.requeue(req),
             Some(i) => {
                 let raw = a.raw.as_ref().and_then(|r| {
@@ -1030,9 +1106,29 @@ impl Worker {
                         isp: isp_meta(&req, a.sensor_model.clone()),
                     }))
                 });
+                let mut lent = None;
                 let data = if a.copy {
                     let copy = copy_frame(&a.buffers[i].data(), layout, stride, size.height);
-                    self.requeue(req);
+                    // A request with a still goes back at once, so that the
+                    // still's buffer is free for the next one.
+                    let planes =
+                        (a.lend && copy.is_some() && still.is_none() && a.lent.len() < MAX_LENT)
+                            .then(|| nv12_planes(&a.buffers[i], stride, size.height))
+                            .flatten();
+                    if let Some((fd, offsets)) = planes {
+                        let cookie = req.cookie();
+                        let me = self.me.clone();
+                        lent = Some(LentBuffer {
+                            fd,
+                            offsets,
+                            release: ReleaseToken::new(move || {
+                                let _ = me.send(Msg::Release { generation, cookie });
+                            }),
+                        });
+                        a.lent.insert(cookie, req);
+                    } else {
+                        self.requeue(req);
+                    }
                     copy.map(FrameData::Memory)
                 } else {
                     let plane = {
@@ -1069,6 +1165,7 @@ impl Worker {
                         stride,
                         layout,
                         data,
+                        lent,
                         meta: meta.clone(),
                         raw,
                         still: false,
@@ -1095,6 +1192,7 @@ impl Worker {
             .flatten();
         st.free.push(i);
         let (size, stride, layout) = (st.size, st.stride, st.layout);
+        let failed_before = std::mem::replace(&mut st.failed, copy.is_none());
         match copy {
             Some(data) => (self.sink)(Event::Frame(Frame {
                 generation,
@@ -1103,17 +1201,72 @@ impl Worker {
                 stride,
                 layout,
                 data: FrameData::Memory(data),
+                lent: None,
                 meta,
                 raw: None,
                 still: true,
             })),
-            None => tracing::warn!(
-                generation,
-                ok,
-                "a still frame came back without its picture"
-            ),
+            None => {
+                tracing::warn!(
+                    generation,
+                    ok,
+                    again = !failed_before,
+                    "a still frame came back without its picture"
+                );
+                if failed_before {
+                    (self.sink)(Event::StillFailed { generation });
+                } else {
+                    st.wanted = 1;
+                }
+            }
         }
     }
+
+    /// The preview's buffer of request `cookie` came back. Requests complete
+    /// in order, so the ones behind a still's wait until the still is done:
+    /// show their frames now, with the metadata known so far. The buffer
+    /// stays as it is until its request completes and is queued again.
+    fn preview_done(&mut self, generation: u64, cookie: u64) {
+        let Some(a) = self
+            .active
+            .as_mut()
+            .filter(|a| a.generation == generation && a.copy)
+        else {
+            return;
+        };
+        let Some(st) = a.still.as_mut().filter(|s| s.in_flight > 0) else {
+            return;
+        };
+        let (Some(meta), Some(fb)) = (&st.last_meta, a.buffers.get(cookie as usize)) else {
+            return;
+        };
+        let Some(done) = fb
+            .metadata()
+            .filter(|m| m.status() == FrameMetadataStatus::Success)
+        else {
+            return;
+        };
+        let Some(data) = copy_frame(&fb.data(), a.layout, a.stride, a.size.height) else {
+            return;
+        };
+        st.shown.insert(cookie);
+        (self.sink)(Event::Frame(Frame {
+            generation,
+            camera: a.camera_id.clone(),
+            size: a.size,
+            stride: a.stride,
+            layout: a.layout,
+            data: FrameData::Memory(data),
+            lent: None,
+            meta: FrameMeta {
+                timestamp_ns: done.timestamp(),
+                ..meta.clone()
+            },
+            raw: None,
+            still: false,
+        }));
+    }
+
     fn release(&mut self, generation: u64, cookie: u64) {
         let Some(a) = self.active.as_mut().filter(|a| a.generation == generation) else {
             return;
@@ -1136,7 +1289,7 @@ impl Worker {
                 Ok(Msg::Release { generation, cookie }) if generation == a.generation => {
                     a.lent.remove(&cookie);
                 }
-                Ok(Msg::Completed(_)) | Ok(Msg::Release { .. }) => {}
+                Ok(Msg::Completed(_) | Msg::PreviewDone { .. } | Msg::Release { .. }) => {}
                 Ok(other) => self.deferred.push_back(other),
                 Err(_) => break,
             }
@@ -1151,7 +1304,7 @@ impl Worker {
         // so they're dropped before the camera and its allocator.
         while let Ok(m) = rx.try_recv() {
             match m {
-                Msg::Completed(_) | Msg::Release { .. } => {}
+                Msg::Completed(_) | Msg::PreviewDone { .. } | Msg::Release { .. } => {}
                 other => self.deferred.push_back(other),
             }
         }
@@ -1196,6 +1349,19 @@ fn beside_usable(cfgs: &libcamera::camera::CameraConfiguration) -> bool {
     layout_of(p.get_pixel_format(), None).is_some()
         && layout_of(s.get_pixel_format(), None).is_some()
         && pixels(s.get_size()) > pixels(p.get_size())
+}
+
+/// The fd of an NV12 buffer and where its two planes start, when both are in
+/// one dmabuf.
+fn nv12_planes(fb: &MappedBuffer, stride: u32, height: u32) -> Option<(RawFd, Vec<u32>)> {
+    let planes = fb.planes();
+    let y = planes.get(0)?;
+    let start = y.offset().unwrap_or(0) as u32;
+    match planes.get(1) {
+        Some(uv) if uv.fd() == y.fd() => Some((y.fd(), vec![start, uv.offset()? as u32])),
+        Some(_) => None,
+        None => Some((y.fd(), vec![start, start + stride * height])),
+    }
 }
 
 /// One frame copied out of its buffer's planes into one piece: the plane
@@ -1272,9 +1438,73 @@ fn caps(map: &ControlInfoMap) -> Caps {
         ae_enable: has(<controls::AeEnable as ControlEntry>::ID),
         ae_metering: has(<controls::AeMeteringMode as ControlEntry>::ID)
             && has(<controls::AfWindows as ControlEntry>::ID),
+        // The lens table's choice, not the camera's.
+        center_weighted: false,
         af_pause: has(<controls::AfPause as ControlEntry>::ID),
         color_gains: color_gains_range(map)
             .filter(|_| has(<controls::AwbEnable as ControlEntry>::ID)),
+        flash: flash_ids(map).is_some(),
+    }
+}
+
+/// The controls of a camera with a flash of its own. libcamera-rs doesn't
+/// know all of them, and draft controls have no stable number: they are
+/// found by name.
+#[derive(Debug, Clone, Copy)]
+struct FlashIds {
+    mode: u32,
+    trigger: u32,
+    required: u32,
+}
+
+/// Values of FlashMode and AePrecaptureTrigger.
+const FLASH_FIRE: i32 = 1;
+const PRECAPTURE_START: i32 = 1;
+const PRECAPTURE_CANCEL: i32 = 2;
+
+fn flash_ids(map: &ControlInfoMap) -> Option<FlashIds> {
+    let list = ControlList::from_info_map(map)?;
+    let ids = list.id_map()?;
+    let find = |name: &str| {
+        ids.iter()?
+            .find(|(_, id)| id.name() == name)
+            .map(|(number, _)| number)
+    };
+    let ids = FlashIds {
+        mode: find("FlashMode")?,
+        trigger: find("AePrecaptureTrigger")?,
+        required: find("FlashRequired")?,
+    };
+    (map.find(ids.mode).is_ok() && map.find(ids.trigger).is_ok()).then_some(ids)
+}
+
+impl FlashIds {
+    fn set(&self, list: &mut ControlList, step: FlashStep) {
+        let (id, value) = match step {
+            FlashStep::Measure => (self.trigger, PRECAPTURE_START),
+            FlashStep::Cancel => (self.trigger, PRECAPTURE_CANCEL),
+            FlashStep::Fire => (self.mode, FLASH_FIRE),
+        };
+        let _ = list.set_raw(id, ControlValue::from(value));
+    }
+
+    fn meta(&self, metadata: &ControlList) -> FlashMeta {
+        let mut meta = FlashMeta::default();
+        for (id, value) in metadata {
+            match value {
+                ControlValue::Int32(v) if id == self.mode => {
+                    meta.lit = v.first() == Some(&FLASH_FIRE);
+                }
+                ControlValue::Int32(v) if id == self.trigger => {
+                    meta.measuring = v.first() == Some(&PRECAPTURE_START);
+                }
+                ControlValue::Bool(v) if id == self.required => {
+                    meta.required = v.first() == Some(&true);
+                }
+                _ => {}
+            }
+        }
+        meta
     }
 }
 
@@ -1312,6 +1542,8 @@ fn set_settings(list: &mut ControlList, s: &ExposureSettings, awb_modes: bool) {
     }
     let _ = list.set(if s.spot {
         controls::AeMeteringMode::Spot
+    } else if s.center_weighted {
+        controls::AeMeteringMode::CentreWeighted
     } else {
         controls::AeMeteringMode::Matrix
     });
@@ -1367,7 +1599,16 @@ fn set_window(list: &mut ControlList, w: &Rect) {
 
 /// Put `c` on a control list. A control the camera doesn't have fails to
 /// set; that's fine.
-fn set_controls(list: &mut ControlList, c: &Controls, exposure_hints: bool, awb_modes: bool) {
+fn set_controls(
+    list: &mut ControlList,
+    c: &Controls,
+    exposure_hints: bool,
+    awb_modes: bool,
+    flash: Option<&FlashIds>,
+) {
+    if let (Some(ids), Some(step)) = (flash, c.flash) {
+        ids.set(list, step);
+    }
     if c.af_continuous {
         let _ = list.set(controls::AfMode::Continuous);
     }
@@ -1474,6 +1715,7 @@ fn frame_meta(req: &Request) -> FrameMeta {
             controls::AeState::Searching => AeState::Searching,
             controls::AeState::Converged => AeState::Converged,
         }),
+        flash: None,
     }
 }
 

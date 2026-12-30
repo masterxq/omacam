@@ -214,6 +214,19 @@ fn have(element: &str) -> bool {
     gst::ElementFactory::find(element).is_some()
 }
 
+/// Whether PipeWire has a source of sound. True when it can't be told.
+fn has_microphone() -> bool {
+    let Some(provider) = gst::DeviceProviderFactory::by_name("pipewiredeviceprovider") else {
+        return true;
+    };
+    if provider.start().is_err() {
+        return true;
+    }
+    let devices = provider.devices();
+    provider.stop();
+    devices.iter().any(|d| d.has_classes("Audio/Source"))
+}
+
 /// Start GStreamer (once per process).
 pub fn init() -> Result<()> {
     gst::init()?;
@@ -235,6 +248,27 @@ const HARDWARE_NAME: &str = "enc";
 /// How long a hardware encoder may hold back every picture while frames
 /// come in before it counts as stuck.
 const HARDWARE_STALL: Duration = Duration::from_secs(3);
+
+/// How long the microphone may take to open.
+const MICROPHONE_WAIT: Duration = Duration::from_secs(3);
+
+/// Start the pipeline. PipeWire's source holds this up for 30 seconds when
+/// the microphone doesn't open. Give up before: the thread has the last hold
+/// on the pipeline then, and ends it when the source lets go.
+fn play(inner: &std::sync::Arc<Inner>) -> Result<()> {
+    let (done, wait) = std::sync::mpsc::channel();
+    let inner = inner.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(inner.pipeline.set_state(gst::State::Playing));
+    });
+    match wait.recv_timeout(MICROPHONE_WAIT) {
+        Ok(result) => {
+            result?;
+            Ok(())
+        }
+        Err(_) => Err(Error::Pipeline("the microphone doesn't open".into())),
+    }
+}
 
 /// What this process knows of the hardware encoder.
 static HARDWARE: AtomicU8 = AtomicU8::new(UNTRIED);
@@ -313,6 +347,25 @@ fn try_hardware(node: &str, width: u32, height: u32) -> Result<()> {
     })();
     let _ = pipeline.set_state(gst::State::Null);
     result
+}
+
+/// Convert and scale (bilinear) for the hardware encoder, which takes NV12.
+/// NV12 at the size of the file passes through untouched. GStreamer converts
+/// YUY2 to I420 and I420 to NV12, and scales NV12, each with code of its own;
+/// in one step, or scaling I420, it goes through its generic converter, at two
+/// to three times the CPU time. The colorimetry is fixed because the encoder
+/// element prefers BT.709, which would turn every pixel.
+fn hardware_scale(input: InputFormat, width: u32, height: u32) -> String {
+    let col = format!("colorimetry=(string)\"{}\"", input.encoder_colorimetry());
+    let first = match input {
+        InputFormat::Nv12(_) => String::new(),
+        _ => format!("videoconvert ! video/x-raw,format=I420,{col} ! "),
+    };
+    format!(
+        "{first}videoconvert ! video/x-raw,format=NV12,{col} \
+         ! videoscale add-borders=false \
+         ! video/x-raw,format=NV12,width={width},height={height},pixel-aspect-ratio=1/1,{col}"
+    )
 }
 
 /// Where the sound comes from.
@@ -514,6 +567,8 @@ struct Timing {
     /// Running time of the last frame, once stopping: audio after it goes.
     end: Option<gst::ClockTime>,
     last: Option<gst::ClockTime>,
+    /// Running time minus the camera's clock, for the least delayed frame.
+    lag: Option<i64>,
     frames: u64,
     /// Encoded pictures, and since when the encoder owes the next one: the
     /// last one, or the first frame after a pause.
@@ -626,7 +681,11 @@ impl Recorder {
         }
     }
 
-    fn start_sound(config: Config) -> Result<Recorder> {
+    fn start_sound(mut config: Config) -> Result<Recorder> {
+        if config.audio == Audio::PipeWire && !has_microphone() {
+            tracing::warn!("no microphone: recording without sound");
+            config.audio = Audio::None;
+        }
         match Recorder::start_with(config.clone()) {
             Ok(r) => Ok(r),
             Err(e) if config.audio == Audio::PipeWire => {
@@ -670,24 +729,9 @@ impl Recorder {
                  ! queue name=aq {big} ! mux."
             ),
         };
-        // The scaler's bilinear by default. The hardware encoder takes NV12:
-        // GStreamer converts YUY2 to I420 and I420 to NV12, and scales NV12,
-        // each with code of its own; in one step, or scaling I420, it goes
-        // through its generic converter, at two to three times the CPU time.
-        // The colorimetry is fixed because the encoder element prefers
-        // BT.709, which would turn every pixel.
         let (ow, oh) = (c.out_width, c.out_height);
         let scale = if c.codec.hardware() {
-            let col = format!(
-                "colorimetry=(string)\"{}\"",
-                c.input.format.encoder_colorimetry()
-            );
-            format!(
-                "videoconvert ! video/x-raw,format=I420,{col} \
-                 ! videoconvert ! video/x-raw,format=NV12,{col} \
-                 ! videoscale add-borders=false \
-                 ! video/x-raw,format=NV12,width={ow},height={oh},pixel-aspect-ratio=1/1,{col}"
-            )
+            hardware_scale(c.input.format, ow, oh)
         } else {
             format!(
                 "videoconvertscale add-borders=false n-threads=4 \
@@ -853,7 +897,7 @@ impl Recorder {
             let mut feed = rec.inner.feed.lock().unwrap();
             rec.inner.apply(&mut feed, 0, (0.0, 0.0));
         }
-        rec.inner.pipeline.set_state(gst::State::Playing)?;
+        play(&rec.inner)?;
         // A source that can't open (no microphone) fails at once; wait a
         // moment for that, not for the whole start (frames before PLAYING
         // are dropped, and the file starts at the first one after).
@@ -1044,6 +1088,26 @@ fn tags(c: &Config) -> String {
     t
 }
 
+/// The furthest a frame's time may lie before its arrival: beyond that the
+/// camera's clock was set, or the camera has another one.
+const MAX_DELAY: i64 = 200_000_000;
+
+/// The time of a frame the camera took at `captured` (its own clock) and
+/// that is here at `now`, nanoseconds. Frames come evenly, but some are held
+/// up on their way: stamped as they arrive the video would stutter. `lag` is
+/// the difference of the clocks with the delay of the fastest frame so far.
+fn frame_time(lag: &mut Option<i64>, now: u64, captured: Option<u64>) -> u64 {
+    let Some(captured) = captured.filter(|&c| c > 0) else {
+        return now;
+    };
+    let here = now as i64 - captured as i64;
+    let lag = match *lag {
+        Some(l) if (0..=MAX_DELAY).contains(&(here - l)) => l,
+        _ => *lag.insert(here),
+    };
+    (captured as i64 + lag).max(0) as u64
+}
+
 impl Tap {
     /// The view of the current camera's frames (the zoom, and its center).
     pub fn set_view(&self, view: View) {
@@ -1086,19 +1150,22 @@ impl Tap {
     /// Hand a frame to the encoder, shared, not copied (see
     /// [`Tap::push_shifted`]).
     pub fn push<T: AsRef<[u8]> + Send + 'static>(&self, data: T) -> Result<()> {
-        self.push_shifted(data, (0.0, 0.0))
+        self.push_shifted(data, (0.0, 0.0), None)
     }
 
     /// Hand a frame to the encoder with its view moved by `shift` (shares
-    /// of the picture, in the frame's axes: stabilization). Its timestamp
-    /// is the pipeline clock's running time now, the clock the
-    /// microphone's sound is stamped with; the first frame becomes the
+    /// of the picture, in the frame's axes: stabilization). `captured` is
+    /// when the camera took it, on any steady clock in nanoseconds: the
+    /// frames keep their distances (see [`frame_time`]). The timestamp is
+    /// in the pipeline clock's running time, the clock the microphone's
+    /// sound is stamped with; the first frame becomes the
     /// file's zero. Frames before the pipeline runs, or after stop, are
     /// dropped, and so is a frame the encoder can't keep up with.
     pub fn push_shifted<T: AsRef<[u8]> + Send + 'static>(
         &self,
         data: T,
         shift: (f64, f64),
+        captured: Option<u64>,
     ) -> Result<()> {
         let inner = &self.inner;
         let (input, serial, caps_change) = {
@@ -1112,11 +1179,13 @@ impl Tap {
         let Some(now) = inner.now() else {
             return Ok(()); // not running yet
         };
-        {
+        let now = {
             let mut t = inner.timing.lock().unwrap();
             if t.end.is_some() {
                 return Ok(());
             }
+            let now =
+                gst::ClockTime::from_nseconds(frame_time(&mut t.lag, now.nseconds(), captured));
             if t.first.is_none() {
                 t.first = Some(now);
                 let offset = -(now.nseconds() as i64);
@@ -1137,7 +1206,8 @@ impl Tap {
             }
             t.last = Some(now);
             t.frames += 1;
-        }
+            now
+        };
         {
             let mut feed = inner.feed.lock().unwrap();
             if caps_change {
@@ -1312,6 +1382,23 @@ mod tests {
     }
 
     #[test]
+    fn late_frames_keep_the_time_they_were_taken() {
+        const MS: u64 = 1_000_000;
+        let mut lag = None;
+        let mut time = |now, captured| frame_time(&mut lag, now * MS, captured) / MS;
+        // The first frame was late itself, the second shows it.
+        assert_eq!(time(1050, Some(7000 * MS)), 1050);
+        assert_eq!(time(1070, Some(7033 * MS)), 1070);
+        assert_eq!(time(1137, Some(7066 * MS)), 1103);
+        assert_eq!(time(1138, Some(7100 * MS)), 1137);
+        // Another clock, and none at all.
+        assert_eq!(time(1200, Some(90 * MS)), 1200);
+        assert_eq!(time(1233, Some(123 * MS)), 1233);
+        assert_eq!(time(1300, Some(0)), 1300);
+        assert_eq!(time(1300, None), 1300);
+    }
+
+    #[test]
     fn yuv_inputs_name_their_size_and_colors() {
         gst::init().unwrap();
         let yuv = |format, stride| Input {
@@ -1372,6 +1459,50 @@ mod tests {
         // RGB stays RGB; the converter gives it the encoder's colors.
         i.format = InputFormat::Bgrx;
         assert_eq!(fields(&i, hw), (None, rate));
+    }
+
+    #[test]
+    fn nv12_reaches_the_hardware_encoder_untouched() {
+        gst::init().unwrap();
+        // The same memory behind the converters, or a copy?
+        let same = |format, stride: u32, width, height| {
+            let i = Input {
+                format,
+                stride,
+                ..input(1920, 1080)
+            };
+            let desc = format!(
+                "appsrc name=in format=time ! {} ! appsink name=out sync=false",
+                hardware_scale(format, width, height)
+            );
+            let p = gst::parse::launch(&desc)
+                .unwrap()
+                .downcast::<gst::Pipeline>()
+                .unwrap();
+            let src = p.by_name("in").unwrap();
+            let src = src.downcast::<gst_app::AppSrc>().unwrap();
+            let sink = p.by_name("out").unwrap();
+            let sink = sink.downcast::<gst_app::AppSink>().unwrap();
+            src.set_caps(Some(&i.caps_for(Codec::V4l2H264, 30)));
+            p.set_state(gst::State::Playing).unwrap();
+            let frame = vec![100u8; stride as usize * 1080 * 3 / 2];
+            let at = frame.as_ptr();
+            let mut buffer = gst::Buffer::from_slice(frame);
+            buffer.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
+            src.push_buffer(buffer).unwrap();
+            let sample = sink
+                .try_pull_sample(gst::ClockTime::from_seconds(5))
+                .expect("a frame");
+            let same = sample.buffer().unwrap().map_readable().unwrap().as_ptr() == at;
+            p.set_state(gst::State::Null).unwrap();
+            same
+        };
+        for (bt709, limited) in [(false, false), (false, true), (true, false), (true, true)] {
+            let nv12 = InputFormat::Nv12(Yuv { bt709, limited });
+            assert!(same(nv12, 1920, 1920, 1080));
+            assert!(!same(nv12, 1920, 1280, 720));
+        }
+        assert!(!same(InputFormat::Yuy2(Yuv::default()), 3840, 1920, 1080));
     }
 
     #[test]
@@ -1655,7 +1786,7 @@ mod tests {
                     .collect();
                 // Stabilization moves the crop a little each frame.
                 let wobble = if i % 2 == 0 { 0.02 } else { -0.02 };
-                tap.push_shifted(frame, (wobble, -wobble)).unwrap();
+                tap.push_shifted(frame, (wobble, -wobble), None).unwrap();
             } else {
                 // Another camera from frame 25: a 16:9 frame mounted the
                 // other way up, unpadded, covering 74 % of its picture's

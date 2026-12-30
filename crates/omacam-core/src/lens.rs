@@ -7,10 +7,12 @@
 //! front camera the selfie one, at the library's default mode.
 
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::backend::{CameraInfo, Location, Size};
+use crate::backend::{CameraInfo, Caps, Location, Size};
+use crate::capture::FOCUS_WAIT;
 use crate::flash::{FlashSpec, Led};
 
 /// What a camera does in the app.
@@ -33,6 +35,17 @@ impl Role {
     }
 }
 
+/// How a camera meters the whole frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Metering {
+    /// Every part counts the same.
+    #[default]
+    Matrix,
+    /// The center counts more.
+    Center,
+}
+
 /// One camera.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lens {
@@ -52,11 +65,18 @@ pub struct Lens {
     /// for instead of the preview (the frames feed the viewfinder and the
     /// recording alike). None: video records the preview's frames.
     pub video: Option<Size>,
+    /// The sensor mode for video at 60 frames a second, where the one the
+    /// camera picks for the size of the video is slower.
+    pub video_60: Option<crate::backend::SensorMode>,
     /// How far the lens zooms, relative to its own view: from `min_zoom`
     /// (1 unless the table says) up to `max_zoom` (None: as far as the
     /// table's `max_zoom` for the whole side reaches).
     pub min_zoom: f64,
     pub max_zoom: Option<f64>,
+    /// The zoom switches to this lens by itself. False, it streams only when
+    /// it's chosen from the lens menu, and is zoomed alone then. (Never for
+    /// the macro lens.)
+    pub on_ladder: bool,
     /// Table says it focuses, and the camera has autofocus.
     pub autofocus: bool,
     pub af_windows: bool,
@@ -117,6 +137,34 @@ pub fn upright_clockwise(rotation: u32) -> u32 {
 }
 
 impl Lens {
+    /// The part of the sensor, about its center, that a stream shows, as
+    /// [`Lens::crop_maximum`] counts: all of it but in the mode for 60
+    /// frames a second.
+    pub fn sensor_area(&self, video_60: bool) -> Option<crate::backend::Rect> {
+        let full = self.crop_maximum?;
+        let (Some(mode), Some(still)) = (self.video_60.filter(|_| video_60), self.still) else {
+            return Some(full);
+        };
+        let side = |full: u32, mode: u32, still: u32| {
+            let share = (mode as f64 * self.video_60_binning() / still.max(1) as f64).min(1.0);
+            (full as f64 * share).round() as u32
+        };
+        let (width, height) = (
+            side(full.width, mode.size.width, still.width),
+            side(full.height, mode.size.height, still.height),
+        );
+        Some(crate::backend::Rect {
+            x: full.x + (full.width - width) as i32 / 2,
+            y: full.y + (full.height - height) as i32 / 2,
+            width,
+            height,
+        })
+    }
+
+    fn video_60_binning(&self) -> f64 {
+        self.video_60.map_or(1.0, |m| m.binning as f64)
+    }
+
     /// The coverage the preview is drawn with: its real one where it
     /// covers the lens's whole picture or the table asks for true framing;
     /// otherwise the whole picture, so the preview fills the view with no
@@ -147,6 +195,19 @@ struct TableFile {
     /// The app takes Night and HDR bursts of its own (see
     /// [`TableSpec::bursts`]); true when left out.
     bursts: Option<bool>,
+    /// Preview buffers while a still stream runs beside the preview (see
+    /// [`TableSpec::beside_buffers`]).
+    beside_buffers: Option<u32>,
+    /// The viewfinder shows the camera's own buffers (see
+    /// [`TableSpec::lend_buffers`]).
+    #[serde(default)]
+    lend_buffers: bool,
+    /// Longest wait of a photo for the autofocus (see
+    /// [`TableSpec::focus_wait`]).
+    focus_wait_ms: Option<u32>,
+    /// How the whole frame is metered (see [`TableSpec::metering`]).
+    #[serde(default)]
+    metering: Metering,
     /// Photos keep the frame's pixels as they are and record the turn
     /// upright in EXIF (see [`TableSpec::exif_orientation`]).
     #[serde(default)]
@@ -190,9 +251,13 @@ struct LensEntry {
     preview: Option<[u32; 2]>,
     still: Option<[u32; 2]>,
     video: Option<[u32; 2]>,
+    /// See [`Lens::video_60`].
+    video_60: Option<SensorModeEntry>,
     /// Zoom limits relative to the lens's own view.
     min_zoom: Option<f64>,
     max_zoom: Option<f64>,
+    /// See [`Lens::on_ladder`]; true when left out.
+    on_ladder: Option<bool>,
     #[serde(default)]
     autofocus: bool,
     #[serde(default)]
@@ -205,6 +270,18 @@ struct LensEntry {
     axis: Option<[f64; 2]>,
     #[serde(default)]
     true_framing: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SensorModeEntry {
+    size: [u32; 2],
+    #[serde(default = "one")]
+    binning: u32,
+}
+
+fn one() -> u32 {
+    1
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -225,6 +302,10 @@ pub enum TableError {
 pub struct TableSpec {
     max_zoom: f64,
     bursts: bool,
+    beside_buffers: Option<u32>,
+    lend_buffers: bool,
+    focus_wait: Duration,
+    metering: Metering,
     exif_orientation: bool,
     jpeg_encoder: Option<String>,
     video_encoder: Option<String>,
@@ -239,6 +320,8 @@ pub const CHEETAH: &str = include_str!("../../../data/cheetah.toml");
 pub const TEGU: &str = include_str!("../../../data/tegu.toml");
 /// The built-in table for the Moto G60s.
 pub const LISBON: &str = include_str!("../../../data/lisbon.toml");
+/// The built-in table for the OnePlus 6.
+pub const ENCHILADA: &str = include_str!("../../../data/enchilada.toml");
 
 /// Highest zoom when the table doesn't say.
 pub const DEFAULT_MAX_ZOOM: f64 = 8.0;
@@ -272,6 +355,15 @@ impl TableSpec {
                     a.is_finite() && b.is_finite() && a > lo && b > lo && a <= 1.0 && b <= 1.0
                 })
             };
+            if e.video_60
+                .as_ref()
+                .is_some_and(|m| m.size.contains(&0) || m.binning == 0)
+            {
+                return Err(TableError::Invalid(format!(
+                    "{}: video_60 needs a size and a binning of at least 1",
+                    e.id
+                )));
+            }
             if !unit(e.coverage, 0.0) {
                 return Err(TableError::Invalid(format!(
                     "{}: coverage must be in (0, 1]",
@@ -322,9 +414,20 @@ impl TableSpec {
                 spec
             }
         };
+        if file.beside_buffers == Some(0) {
+            return Err(TableError::Invalid(
+                "beside_buffers must be at least 1".into(),
+            ));
+        }
         Ok(TableSpec {
             max_zoom,
             bursts: file.bursts.unwrap_or(true),
+            beside_buffers: file.beside_buffers,
+            lend_buffers: file.lend_buffers,
+            focus_wait: file
+                .focus_wait_ms
+                .map_or(FOCUS_WAIT, |ms| Duration::from_millis(ms.into())),
+            metering: file.metering,
             exif_orientation: file.exif_orientation,
             jpeg_encoder: file.jpeg_encoder.filter(|n| !n.is_empty()),
             video_encoder: file.video_encoder.filter(|n| !n.is_empty()),
@@ -354,6 +457,10 @@ impl TableSpec {
         TableSpec::parse(LISBON).expect("built-in lens table parses")
     }
 
+    pub fn enchilada() -> TableSpec {
+        TableSpec::parse(ENCHILADA).expect("built-in lens table parses")
+    }
+
     /// The built-in table for the device whose device-tree `compatible`
     /// strings are given (the Pixel 7 Pro's when none matches).
     pub fn builtin(compatible: &[&str]) -> TableSpec {
@@ -361,6 +468,8 @@ impl TableSpec {
             TableSpec::tegu()
         } else if compatible.contains(&"motorola,lisbon") {
             TableSpec::lisbon()
+        } else if compatible.contains(&"oneplus,enchilada") {
+            TableSpec::enchilada()
         } else {
             TableSpec::cheetah()
         }
@@ -371,6 +480,10 @@ impl TableSpec {
         TableSpec {
             max_zoom: DEFAULT_MAX_ZOOM,
             bursts: true,
+            beside_buffers: None,
+            lend_buffers: false,
+            focus_wait: FOCUS_WAIT,
+            metering: Metering::default(),
             exif_orientation: false,
             jpeg_encoder: None,
             video_encoder: None,
@@ -387,6 +500,28 @@ impl TableSpec {
     /// work and stay hidden.
     pub fn bursts(&self) -> bool {
         self.bursts
+    }
+
+    /// How many buffers the preview gets while a still stream runs beside
+    /// it. Requests complete in order: the ones behind a photo's wait for
+    /// it, and the preview needs enough of them to run on meanwhile. The
+    /// app's usual number when left out.
+    pub fn beside_buffers(&self) -> Option<u32> {
+        self.beside_buffers
+    }
+
+    /// The viewfinder shows NV12 photo previews from the camera's own
+    /// buffers instead of uploading the copies: for a GPU that imports them.
+    /// The copies stay, for the measurements and as the way back.
+    pub fn lend_buffers(&self) -> bool {
+        self.lend_buffers
+    }
+
+    /// The longest a photo waits for a scan of the autofocus: a camera whose
+    /// first scan after its start takes longer than [`FOCUS_WAIT`] says so
+    /// (`focus_wait_ms`). The photo is taken as soon as the scan is done.
+    pub fn focus_wait(&self) -> Duration {
+        self.focus_wait
     }
 
     /// Whether a photo keeps the frame's pixels as the camera gave them
@@ -420,6 +555,11 @@ impl TableSpec {
         self.renderer.as_deref()
     }
 
+    /// How the camera meters the whole frame when no point is tapped.
+    pub fn metering(&self) -> Metering {
+        self.metering
+    }
+
     /// The flash LED: which one, how bright, and when auto fires.
     pub fn flash(&self) -> &FlashSpec {
         &self.flash
@@ -428,6 +568,10 @@ impl TableSpec {
     /// Match the table against the cameras present.
     pub fn resolve(&self, cameras: &[CameraInfo]) -> LensTable {
         let mut lenses = Vec::new();
+        let caps = |cam: &CameraInfo| Caps {
+            center_weighted: self.metering == Metering::Center,
+            ..cam.caps.clone()
+        };
         for cam in cameras {
             if let Some(e) = self.entries.iter().find(|e| e.id == cam.id) {
                 lenses.push(Lens {
@@ -441,12 +585,17 @@ impl TableSpec {
                     preview: e.preview.map(|[w, h]| Size::new(w, h)),
                     still: e.still.map(|[w, h]| Size::new(w, h)),
                     video: e.video.map(|[w, h]| Size::new(w, h)),
+                    video_60: e.video_60.as_ref().map(|m| crate::backend::SensorMode {
+                        size: Size::new(m.size[0], m.size[1]),
+                        binning: m.binning,
+                    }),
                     min_zoom: e.min_zoom.unwrap_or(1.0),
                     max_zoom: e.max_zoom,
+                    on_ladder: e.role != Role::Macro && e.on_ladder.unwrap_or(true),
                     autofocus: e.autofocus && cam.autofocus,
                     af_windows: cam.af_windows,
                     crop_maximum: cam.crop_maximum,
-                    caps: cam.caps.clone(),
+                    caps: caps(cam),
                     base_iso: e.base_iso.unwrap_or(DEFAULT_BASE_ISO),
                     mirror: e.mirror,
                     rotation: e.rotation.unwrap_or(cam.rotation % 360),
@@ -484,12 +633,14 @@ impl TableSpec {
                 preview: None,
                 still: None,
                 video: None,
+                video_60: None,
                 min_zoom: 1.0,
                 max_zoom: None,
+                on_ladder: true,
                 autofocus: cam.autofocus,
                 af_windows: cam.af_windows,
                 crop_maximum: cam.crop_maximum,
-                caps: cam.caps.clone(),
+                caps: caps(cam),
                 base_iso: DEFAULT_BASE_ISO,
                 mirror: role == Role::Front,
                 rotation: cam.rotation % 360,
@@ -502,6 +653,9 @@ impl TableSpec {
             lenses,
             max_zoom: self.max_zoom,
             bursts: self.bursts,
+            beside_buffers: self.beside_buffers,
+            lend_buffers: self.lend_buffers,
+            focus_wait: self.focus_wait,
             flash: self.flash.clone(),
         }
     }
@@ -513,6 +667,9 @@ pub struct LensTable {
     lenses: Vec<Lens>,
     max_zoom: f64,
     bursts: bool,
+    beside_buffers: Option<u32>,
+    lend_buffers: bool,
+    focus_wait: Duration,
     flash: FlashSpec,
 }
 
@@ -545,13 +702,22 @@ impl LensTable {
     }
 
     /// The lenses of one side, ordered by zoom: the indices into
-    /// [`LensTable::lenses`]. The macro lens isn't on it.
+    /// [`LensTable::lenses`].
     pub fn ladder(&self, facing: Facing) -> Vec<usize> {
         let mut idx: Vec<usize> = (0..self.lenses.len())
-            .filter(|&i| self.lenses[i].role != Role::Macro)
+            .filter(|&i| self.lenses[i].on_ladder)
             .filter(|&i| (self.lenses[i].role == Role::Front) == (facing == Facing::Front))
             .collect();
         idx.sort_by(|&a, &b| self.lenses[a].zoom.total_cmp(&self.lenses[b].zoom));
+        idx
+    }
+
+    /// The back's lenses beside the ladder, the macro lens last.
+    pub fn apart(&self) -> Vec<usize> {
+        let mut idx: Vec<usize> = (0..self.lenses.len())
+            .filter(|&i| !self.lenses[i].on_ladder && self.lenses[i].role != Role::Front)
+            .collect();
+        idx.sort_by_key(|&i| self.lenses[i].role == Role::Macro);
         idx
     }
 
@@ -565,6 +731,23 @@ impl LensTable {
     /// Whether the app may take bursts of its own ([`TableSpec::bursts`]).
     pub fn bursts(&self) -> bool {
         self.bursts
+    }
+
+    /// The preview's buffers beside a still stream
+    /// ([`TableSpec::beside_buffers`]).
+    pub fn beside_buffers(&self) -> Option<u32> {
+        self.beside_buffers
+    }
+
+    /// Whether the viewfinder shows the camera's own buffers
+    /// ([`TableSpec::lend_buffers`]).
+    pub fn lend_buffers(&self) -> bool {
+        self.lend_buffers
+    }
+
+    /// How long a photo waits for the autofocus ([`TableSpec::focus_wait`]).
+    pub fn focus_wait(&self) -> Duration {
+        self.focus_wait
     }
 
     /// The flash LED ([`TableSpec::flash`]).
@@ -669,6 +852,68 @@ mod tests {
     }
 
     #[test]
+    fn enchilada_table_matches_its_three_cameras() {
+        let cam = |id: &str, location, rotation| CameraInfo {
+            id: id.into(),
+            location,
+            rotation,
+            model: "sensor".into(),
+            autofocus: true,
+            ..CameraInfo::default()
+        };
+        // In the order libcamera lists them on the phone: the second back
+        // camera may come first.
+        let cams = vec![
+            cam(
+                "/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10",
+                Location::Back,
+                270,
+            ),
+            cam(
+                "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a",
+                Location::Back,
+                270,
+            ),
+            cam(
+                "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@10",
+                Location::Front,
+                90,
+            ),
+        ];
+        let t = TableSpec::builtin(&["oneplus,enchilada", "qcom,sdm845"]).resolve(&cams);
+        assert_eq!(t.lenses().len(), 3);
+        let main = t.get(t.by_role(Role::Main).expect("main"));
+        assert_eq!(main.id, "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a");
+        assert!(main.autofocus);
+        let main = t.by_role(Role::Main).expect("main");
+        let tele = t.by_role(Role::Tele).expect("tele");
+        assert_eq!(t.ladder(Facing::Back), vec![main], "the zoom stays on main");
+        assert_eq!(t.apart(), vec![tele]);
+        assert!([main, tele].iter().all(|&i| t.get(i).autofocus));
+        assert_eq!(t.focus_wait(), Duration::from_millis(2500));
+        assert_eq!(TableSpec::lisbon().focus_wait(), FOCUS_WAIT);
+        let front = t.get(t.by_role(Role::Front).expect("front"));
+        assert!(front.mirror && !front.autofocus);
+        assert_eq!(front.still, Some(Size::new(2304, 1728)));
+    }
+
+    #[test]
+    fn the_table_chooses_the_metering_of_the_whole_frame() {
+        let cams = cheetah_cameras();
+        for spec in [TableSpec::cheetah(), TableSpec::lisbon()] {
+            assert_eq!(spec.metering(), Metering::Matrix);
+        }
+        let even = TableSpec::cheetah().resolve(&cams);
+        assert!(even.lenses().iter().all(|l| !l.caps.center_weighted));
+        let center = TableSpec::parse("metering = \"center\"\n").unwrap();
+        let t = center.resolve(&cams);
+        assert!(!t.lenses().is_empty());
+        assert!(t.lenses().iter().all(|l| l.caps.center_weighted));
+        assert!(TableSpec::parse("metering = \"sometimes\"\n").is_err());
+        assert_eq!(TableSpec::enchilada().metering(), Metering::Center);
+    }
+
+    #[test]
     fn bursts_are_on_unless_the_table_turns_them_off() {
         for spec in [TableSpec::cheetah(), TableSpec::tegu(), TableSpec::empty()] {
             assert!(spec.bursts());
@@ -678,6 +923,21 @@ mod tests {
         let off = TableSpec::parse("bursts = false\n").unwrap();
         assert!(!off.bursts() && !off.resolve(&[]).bursts());
         assert!(TableSpec::parse("bursts = \"no\"\n").is_err());
+    }
+
+    #[test]
+    fn a_table_may_ask_for_more_buffers_beside_a_still_stream() {
+        let of = |text| {
+            TableSpec::parse(text)
+                .unwrap()
+                .resolve(&[])
+                .beside_buffers()
+        };
+        assert_eq!(of(""), None);
+        assert_eq!(of("beside_buffers = 12\n"), Some(12));
+        assert!(TableSpec::parse("beside_buffers = 0\n").is_err());
+        assert_eq!(TableSpec::lisbon().beside_buffers(), None);
+        assert!(!TableSpec::lisbon().lend_buffers());
     }
 
     #[test]
@@ -700,6 +960,8 @@ mod tests {
             assert_eq!(spec.video_encoder(), None);
         }
         assert_eq!(TableSpec::lisbon().video_encoder(), Some("mtk-vcodec-enc"));
+        let enchilada = TableSpec::enchilada();
+        assert_eq!(enchilada.video_encoder(), Some("qcom-venus-encoder"));
         let none = TableSpec::parse("video_encoder = \"\"\n").unwrap();
         assert_eq!(none.video_encoder(), None);
     }

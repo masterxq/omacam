@@ -30,6 +30,9 @@ pub struct Target {
     /// A preview from the camera's video stream
     /// ([`crate::backend::StreamRequest::video`]).
     pub video: bool,
+    /// From the sensor's mode for 60 frames a second
+    /// ([`crate::lens::Lens::video_60`]).
+    pub video_60: bool,
     /// Start values (exposure hints, autofocus mode). Not part of identity.
     pub controls: Controls,
 }
@@ -42,6 +45,7 @@ impl Target {
             purpose,
             still_beside: false,
             video: false,
+            video_60: false,
             controls: Controls::default(),
         }
     }
@@ -51,6 +55,7 @@ impl Target {
             && self.purpose == other.purpose
             && self.still_beside == other.still_beside
             && self.video == other.video
+            && self.video_60 == other.video_60
     }
 }
 
@@ -210,6 +215,17 @@ impl SwitchController {
         }
         self.wanted = target;
         self.drive()
+    }
+
+    /// Start the running stream again as `target`, although nothing about
+    /// it changed: it gives no pictures.
+    pub fn restart(&mut self, target: Target, now: Instant) -> Vec<Action> {
+        if !matches!(self.state, State::Streaming { .. }) {
+            return Vec::new();
+        }
+        self.switch_began.get_or_insert(now);
+        self.wanted = Some(target.clone());
+        self.start(target)
     }
 
     pub fn on_started(&mut self, generation: u64) -> Vec<Action> {

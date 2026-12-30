@@ -11,7 +11,7 @@ use gtk::{gdk, gio, glib};
 use gtk4 as gtk;
 use libadwaita as adw;
 
-use omacam_core::backend::{Backend, Command, Event, Frame, FrameData, PixelLayout};
+use omacam_core::backend::{Backend, Command, Event, Frame, FrameData, LentBuffer, PixelLayout};
 use omacam_core::controller::{Options, Output, Picture};
 use omacam_core::flash::{FlashMode, Light};
 use omacam_core::focus::Status as FocusStatus;
@@ -242,6 +242,9 @@ struct App {
     zoom_indicator: gtk::Label,
     status: gtk::Label,
     status_box: gtk::Box,
+    spinner: gtk::Spinner,
+    /// The view says that the camera was given up.
+    stalled: Cell<bool>,
     shutter: gtk::Button,
     flip: gtk::Button,
     thumb: gtk::Button,
@@ -425,7 +428,10 @@ impl RecLink {
             );
             shift = omacam_core::framing::upright_to_frame_vector(up, lens.rotation, lens.mirror);
         }
-        if let Err(e) = self.tap.push_shifted(pixels, shift) {
+        if let Err(e) = self
+            .tap
+            .push_shifted(pixels, shift, Some(frame.meta.timestamp_ns))
+        {
             tracing::warn!(error = %e, "frame not recorded");
         }
     }
@@ -896,6 +902,8 @@ fn build(gtk_app: &adw::Application, cli: Cli) {
         zoom_indicator,
         status,
         status_box,
+        spinner,
+        stalled: Cell::new(false),
         shutter,
         flip,
         thumb,
@@ -980,7 +988,7 @@ fn build(gtk_app: &adw::Application, cli: Cli) {
             }
             let fps = if b.is_active() { 60 } else { 30 };
             a.change_settings(|s| s.video_fps = fps);
-            if let Some(out) = a.with_controller(|c| c.set_video_fps(fps)) {
+            if let Some(out) = a.with_controller(|c| c.set_video_fps(fps, Instant::now())) {
                 a.apply(out);
             }
         });
@@ -1327,7 +1335,15 @@ fn yuv_color_state(c: omacam_core::backend::YuvColor) -> Option<gdk::ColorState>
 
 /// A texture for the viewfinder, and for a memory frame its pixels as
 /// shared bytes (the recorder takes the same bytes, no copy).
-fn texture(display: &gdk::Display, frame: Frame) -> Option<(gdk::Texture, Option<glib::Bytes>)> {
+fn texture(
+    display: &gdk::Display,
+    mut frame: Frame,
+) -> Option<(gdk::Texture, Option<glib::Bytes>)> {
+    if let Some(lent) = frame.lent.take() {
+        if let Some(tex) = lent_texture(display, &frame, lent) {
+            return Some((tex, None));
+        }
+    }
     let (w, h) = (frame.size.width as i32, frame.size.height as i32);
     match frame.data {
         FrameData::Memory(_) | FrameData::Shared(_) => {
@@ -1397,6 +1413,43 @@ fn texture(display: &gdk::Display, frame: Frame) -> Option<(gdk::Texture, Option
             }
         }
     }
+}
+
+/// A texture on the camera's own buffer of a YUV frame. None where GTK or
+/// the GPU doesn't take it; the first refusal is the last try.
+fn lent_texture(display: &gdk::Display, frame: &Frame, lent: LentBuffer) -> Option<gdk::Texture> {
+    thread_local!(static REFUSED: Cell<bool> = const { Cell::new(false) });
+    if REFUSED.get() {
+        return None;
+    }
+    let color = yuv_color_state(frame.layout.yuv()?)?;
+    let mut b = gdk::DmabufTextureBuilder::new()
+        .set_display(display)
+        .set_width(frame.size.width)
+        .set_height(frame.size.height)
+        .set_fourcc(frame.layout.fourcc())
+        .set_modifier(0) // DRM_FORMAT_MOD_LINEAR
+        .set_color_state(Some(&color))
+        .set_n_planes(lent.offsets.len() as u32);
+    // SAFETY: the backend keeps the buffer alive and unqueued until
+    // `release` is dropped; GTK calls the release function when it no
+    // longer reads it.
+    let built = unsafe {
+        for (plane, offset) in (0..).zip(&lent.offsets) {
+            b = b
+                .set_fd(plane, lent.fd)
+                .set_offset(plane, *offset)
+                .set_stride(plane, frame.stride);
+        }
+        let release = lent.release;
+        b.build_with_release_func(move || drop(release))
+    };
+    built
+        .inspect_err(|e| {
+            tracing::warn!(error = %e, "the camera's buffers can't be shown, using copies");
+            REFUSED.set(true);
+        })
+        .ok()
 }
 
 /// Mean brightness (0-255) of a memory frame, from a sparse sample.
@@ -1542,7 +1595,32 @@ impl App {
                 }
             }
         }
+        self.show_stalled();
         self.refresh();
+    }
+
+    /// A camera that gives no pictures, also after another start: a word
+    /// about it in place of its last picture, and the end of a recording.
+    fn show_stalled(self: &Rc<Self>) {
+        let stalled = self
+            .controller
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.view().stalled);
+        if self.stalled.replace(stalled) == stalled {
+            return;
+        }
+        if stalled {
+            self.stop_recording();
+            self.viewfinder.clear();
+            self.shown_camera.borrow_mut().take();
+            self.status
+                .set_label("The camera sends no pictures.\nPress the shutter to try again.");
+        } else {
+            self.status.set_label("Starting the camera…");
+        }
+        self.spinner.set_visible(!stalled);
+        self.status_box.set_visible(true);
     }
 
     fn with_controller<R>(&self, f: impl FnOnce(&mut Controller) -> R) -> Option<R> {
@@ -2838,6 +2916,11 @@ impl App {
     /// The shutter button, a volume key or the control socket: start the
     /// self-timer if one is set, or cancel a running one.
     fn press_shutter(self: &Rc<Self>) {
+        // Not a photo or a recording: the camera once more.
+        if self.stalled.get() {
+            self.take_photo();
+            return;
+        }
         let video = self
             .controller
             .borrow()
@@ -2990,6 +3073,9 @@ impl App {
         };
         match omacam_record::Recorder::start(config) {
             Ok(recorder) => {
+                if recorder.config().audio == omacam_record::Audio::None {
+                    self.error("No microphone: recording without sound");
+                }
                 let tap = recorder.tap();
                 tap.set_view(lens.view);
                 *self.rec_tap.lock().unwrap() = Some(RecLink {
@@ -3237,7 +3323,7 @@ impl App {
             let out = a.with_controller(|c| {
                 let mut out = c.set_low_light(s.low_light, now);
                 out.extend(c.set_hold_lens(!s.switch_lenses_by_zoom, now));
-                out.extend(c.set_video_fps(s.video_fps));
+                out.extend(c.set_video_fps(s.video_fps, Instant::now()));
                 out
             });
             if let Some(out) = out {

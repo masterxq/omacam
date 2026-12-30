@@ -1,3 +1,39 @@
+omacam (0.3.8) UNRELEASED; urgency=medium
+
+  * Stamp the frames of a video with the time the camera took them, it no
+    longer stutters where a frame was late.
+
+ -- masterxq <masterxq@users.noreply.github.com>  Tue, 29 Dec 2026 17:00:00 +0100
+
+omacam (0.3.7) UNRELEASED; urgency=medium
+
+  * Record at 60 fps also when video is chosen before the camera has started.
+  * Show the camera's own buffers in the photo viewfinder of the OnePlus 6.
+  * Draw the viewfinder without an offscreen image for each frame.
+
+ -- masterxq <masterxq@users.noreply.github.com>  Tue, 29 Dec 2026 16:30:00 +0100
+
+omacam (0.3.6) UNRELEASED; urgency=medium
+
+  * Wait longer for the first scan of the autofocus on the OnePlus 6.
+  * Keep the zoom of the OnePlus 6 on the main camera, the other back camera
+    comes from the lens menu.
+
+ -- masterxq <masterxq@users.noreply.github.com>  Tue, 29 Dec 2026 14:40:00 +0100
+
+omacam (0.3.5) UNRELEASED; urgency=medium
+
+  * Keep the preview going while a photo is made.
+  * Encode photos with the JPEG encoder of the SDM845.
+
+ -- masterxq <masterxq@users.noreply.github.com>  Tue, 29 Dec 2026 14:10:00 +0100
+
+omacam (0.3.4) UNRELEASED; urgency=medium
+
+  * Start a camera that gives no pictures again, once, then say so.
+
+ -- masterxq <masterxq@users.noreply.github.com>  Tue, 29 Dec 2026 10:40:00 +0100
+
 omacam (0.3.3) UNRELEASED; urgency=medium
 
   * Debian packaging for the lisbon branch. debian/build.sh puts the

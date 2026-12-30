@@ -4,16 +4,19 @@
 use std::time::{Duration, Instant};
 
 use crate::backend::{Awb, Caps, ExposureSettings, Setting};
-use crate::backend::{CameraInfo, Command, Event, Frame, FrameMeta, Purpose, StreamRequest};
+use crate::backend::{
+    CameraInfo, Command, Event, FlashStep, Frame, FrameMeta, Purpose, StreamRequest,
+};
 use crate::capture::{self, CaptureController, Step};
 use crate::exposure;
 use crate::exposure_control::{self, Exposure};
-use crate::flash::{FlashMode, Light, PreFlash, PreFlashStep};
+use crate::flash::{FlashMeasure, FlashMeasureStep, FlashMode, Light, PreFlash, PreFlashStep};
 use crate::focus::{self, FocusController};
 use crate::framing;
 pub use crate::framing::Transform;
 use crate::lens::{Facing, Lens, LensTable, Role, TableSpec};
 use crate::lowlight::{self, LowLight};
+use crate::stall::{StallWatch, Verdict};
 use crate::switch::{Action, FrameKind, SwitchController, Target};
 use crate::zoom::{Ladder, ZoomPlanner, ZoomSource};
 
@@ -193,6 +196,10 @@ pub struct ViewState {
     pub lens_name: String,
     pub switching: bool,
     pub capturing: bool,
+    /// The camera gave no pictures, also after another start, and is
+    /// stopped: [`Controller::shutter`] and [`Controller::resume`] try it
+    /// again.
+    pub stalled: bool,
     pub can_flip: bool,
     /// The back side has a macro lens to turn on.
     pub can_macro: bool,
@@ -260,10 +267,21 @@ impl Side {
         Side::of(table, table.ladder(facing), table.max_zoom(facing))
     }
 
-    /// The macro lens alone, zoomed digitally.
-    fn macro_lens(table: &LensTable) -> Option<Side> {
-        let lens = table.by_role(Role::Macro)?;
-        Side::of(table, vec![lens], crate::lens::MACRO_MAX_ZOOM)
+    /// A lens beside the ladder, alone and zoomed digitally.
+    fn apart(table: &LensTable, lens: usize) -> Option<Side> {
+        let max_zoom = match table.get(lens).role {
+            Role::Macro => crate::lens::MACRO_MAX_ZOOM,
+            _ => table.max_zoom(Facing::Back),
+        };
+        Side::of(table, vec![lens], max_zoom)
+    }
+
+    fn all_apart(table: &LensTable) -> Vec<Side> {
+        table
+            .apart()
+            .into_iter()
+            .filter_map(|lens| Side::apart(table, lens))
+            .collect()
     }
 
     fn of(table: &LensTable, lenses: Vec<usize>, max_zoom: f64) -> Option<Side> {
@@ -332,10 +350,10 @@ pub struct Controller {
     opts: Options,
     back: Option<Side>,
     front: Option<Side>,
-    /// The back side's macro lens, outside its zoom ladder.
-    macro_side: Option<Side>,
-    /// The macro lens streams for the back side.
-    macro_on: bool,
+    /// The back side's lenses beside its zoom ladder, the macro lens last.
+    apart: Vec<Side>,
+    /// The one of them that streams for the back side.
+    apart_on: Option<usize>,
     facing: Facing,
     switch: SwitchController,
     capture: CaptureController,
@@ -344,6 +362,9 @@ pub struct Controller {
     last_meta: Option<(usize, FrameMeta)>,
     suspended: bool,
     retry_at: Option<Instant>,
+    stall: StallWatch,
+    /// Given up on the camera ([`ViewState::stalled`]).
+    stalled: bool,
     mode: Mode,
     recording: bool,
     low_light: LowLight,
@@ -352,6 +373,8 @@ pub struct Controller {
     pro: bool,
     /// The highest frame rate each camera's current mode allows and its
     /// lowest where reported (from the stream's start), by camera id.
+    /// The shutter was pressed while a photo was being taken.
+    queued: bool,
     frame_rates: std::collections::HashMap<String, (f64, Option<f64>)>,
     /// The running stream's generation when it has a still stream beside
     /// its preview, and that stream's size.
@@ -363,6 +386,8 @@ pub struct Controller {
     tap_point: Option<(f64, f64)>,
     /// The wait under the light before a flash photo.
     pre_flash: Option<PreFlash>,
+    /// The measurement before a photo with the camera's own flash.
+    flash_measure: Option<FlashMeasure>,
     /// The LED is lit for the photo being taken.
     flash_photo: bool,
     /// The photo under the light asked for a focus scan: continuous
@@ -386,11 +411,8 @@ impl Controller {
         let table = spec.resolve(cameras);
         let mut back = Side::new(&table, Facing::Back);
         let mut front = Side::new(&table, Facing::Front);
-        let mut macro_side = Side::macro_lens(&table);
-        for s in [&mut back, &mut front, &mut macro_side]
-            .into_iter()
-            .flatten()
-        {
+        let mut apart = Side::all_apart(&table);
+        for s in back.iter_mut().chain(&mut front).chain(&mut apart) {
             s.planner.set_hold_lens(opts.hold_lens);
         }
         // The back camera, unless there's only a front one.
@@ -399,30 +421,36 @@ impl Controller {
         } else {
             Facing::Front
         };
+        let mut capture = CaptureController::new();
+        capture.set_focus_wait(table.focus_wait());
         Controller {
             table,
             opts,
             back,
             front,
-            macro_side,
-            macro_on: false,
+            apart,
+            apart_on: None,
             facing,
             switch: SwitchController::new(),
-            capture: CaptureController::new(),
+            capture,
             focus: FocusController::new(),
             exposure: Exposure::new(),
             last_meta: None,
             suspended: true,
             retry_at: None,
+            stall: StallWatch::default(),
+            stalled: false,
             mode: Mode::Photo,
             recording: false,
             low_light: LowLight::default(),
             pro: false,
+            queued: false,
             frame_rates: std::collections::HashMap::new(),
             beside: None,
             no_beside: std::collections::HashSet::new(),
             tap_point: None,
             pre_flash: None,
+            flash_measure: None,
             flash_photo: false,
             flash_focus: false,
             light: Light::Off,
@@ -459,21 +487,32 @@ impl Controller {
         let mut out = Vec::new();
         self.capture.abort();
         self.abort_flash();
+        self.queued = false;
         self.focus.reset();
         self.retry_at = None;
         self.last_meta = None;
         let table = spec.resolve(cameras);
         self.back = Side::new(&table, Facing::Back);
         self.front = Side::new(&table, Facing::Front);
-        self.macro_side = Side::macro_lens(&table);
+        let chosen = self
+            .apart_on
+            .map(|i| self.table.get(self.apart[i].planned()).id.clone());
+        self.apart = Side::all_apart(&table);
+        self.apart_on = chosen.and_then(|id| {
+            self.apart
+                .iter()
+                .position(|s| table.get(s.planned()).id == id)
+        });
         let hold = self.opts.hold_lens;
-        for s in [&mut self.back, &mut self.front, &mut self.macro_side]
-            .into_iter()
-            .flatten()
+        for s in self
+            .back
+            .iter_mut()
+            .chain(&mut self.front)
+            .chain(&mut self.apart)
         {
             s.planner.set_hold_lens(hold);
         }
-        self.macro_on &= self.macro_side.is_some();
+        self.capture.set_focus_wait(table.focus_wait());
         self.table = table;
         let table = &self.table;
         self.switch.remap(|id| table.index_of(id));
@@ -498,18 +537,31 @@ impl Controller {
         out
     }
 
+    /// The macro lens among the lenses beside the ladder.
+    fn macro_lens(&self) -> Option<usize> {
+        self.apart.iter().position(|s| s.roles[0] == Role::Macro)
+    }
+
+    fn macro_on(&self) -> bool {
+        self.apart_on.is_some() && self.apart_on == self.macro_lens()
+    }
+
     fn side(&self) -> Option<&Side> {
         match self.facing {
-            Facing::Back if self.macro_on => self.macro_side.as_ref(),
-            Facing::Back => self.back.as_ref(),
+            Facing::Back => match self.apart_on {
+                Some(i) => self.apart.get(i),
+                None => self.back.as_ref(),
+            },
             Facing::Front => self.front.as_ref(),
         }
     }
 
     fn side_mut(&mut self) -> Option<&mut Side> {
         match self.facing {
-            Facing::Back if self.macro_on => self.macro_side.as_mut(),
-            Facing::Back => self.back.as_mut(),
+            Facing::Back => match self.apart_on {
+                Some(i) => self.apart.get_mut(i),
+                None => self.back.as_mut(),
+            },
             Facing::Front => self.front.as_mut(),
         }
     }
@@ -524,7 +576,7 @@ impl Controller {
             })
             .unwrap_or((1.0, 1.0, 1.0));
         let presets = match self.facing {
-            Facing::Back if self.macro_on => &MACRO_PRESETS[..],
+            Facing::Back if self.macro_on() => &MACRO_PRESETS[..],
             Facing::Back => &BACK_PRESETS[..],
             Facing::Front => &FRONT_PRESETS[..],
         };
@@ -541,16 +593,17 @@ impl Controller {
             zoom_ceiling: side.map(|s| s.planner.ceiling()).unwrap_or(max_zoom),
             // The macro lens is off the ladder: its own view is its 1×.
             zoom_unit: side
-                .filter(|_| self.facing == Facing::Back && self.macro_on)
+                .filter(|_| self.facing == Facing::Back && self.macro_on())
                 .map(|s| self.table.get(s.planned()).zoom)
                 .unwrap_or(1.0),
             lens_role: lens.map(|l| l.role),
             lens_name: lens.map(|l| l.name.clone()).unwrap_or_default(),
             switching: self.switch.is_switching(),
             capturing: self.busy(),
+            stalled: self.stalled,
             can_flip: self.back.is_some() && self.front.is_some(),
-            can_macro: self.facing == Facing::Back && self.macro_side.is_some(),
-            macro_on: self.facing == Facing::Back && self.macro_on,
+            can_macro: self.facing == Facing::Back && self.macro_lens().is_some(),
+            macro_on: self.facing == Facing::Back && self.macro_on(),
             last_switch: self.switch.last_switch_time(),
             exposure: self.exposure_view(),
             focus: self.focus.indicator(),
@@ -566,21 +619,18 @@ impl Controller {
         }
     }
 
-    /// The back's lenses: the zoom ladder's, widest first, then the macro
-    /// lens. None on the front side, nor for a back with a single lens.
+    /// The back's lenses: the zoom ladder's, widest first, then the ones
+    /// beside it, the macro lens last. None on the front side, nor for a back with a single lens.
     fn lens_choices(&self) -> Vec<LensChoice> {
         let Some(back) = self.back.as_ref().filter(|_| self.facing == Facing::Back) else {
             return Vec::new();
         };
-        let chosen = if self.macro_on {
-            self.macro_side.as_ref().map(|s| s.planned())
-        } else {
-            Some(back.planned())
+        let chosen = match self.apart_on {
+            Some(i) => self.apart[i].planned(),
+            None => back.planned(),
         };
         let mut lenses: Vec<usize> = back.lenses.clone();
-        if let Some(m) = &self.macro_side {
-            lenses.extend(&m.lenses);
-        }
+        lenses.extend(self.apart.iter().map(|s| s.planned()));
         if lenses.len() < 2 {
             return Vec::new();
         }
@@ -589,7 +639,7 @@ impl Controller {
             .map(|lens| LensChoice {
                 lens,
                 role: self.table.get(lens).role,
-                active: Some(lens) == chosen,
+                active: lens == chosen,
             })
             .collect()
     }
@@ -626,7 +676,7 @@ impl Controller {
             });
         }
         let chosen = side.planned();
-        let shown = self.facing == Facing::Front || !self.macro_on;
+        let shown = self.facing == Facing::Front || self.apart_on.is_none();
         if shown {
             let zoom = side.planner.zoom();
             let active = buttons
@@ -640,12 +690,20 @@ impl Controller {
         buttons
     }
 
-    /// The streaming camera's mode allows 60 fps.
+    /// The streaming camera's mode allows 60 fps, or another one for it.
     fn can_60fps(&self) -> bool {
-        self.switch
-            .streaming()
-            .and_then(|(_, t)| self.frame_rates.get(&t.camera))
-            .is_some_and(|&(f, _)| f >= 59.0)
+        let Some((_, t)) = self.switch.streaming() else {
+            return false;
+        };
+        self.frame_rates.get(&t.camera).is_some_and(|&(f, _)| {
+            f >= 59.0 || !t.video_60 && self.fast_mode(self.table.lenses().get(t.lens)).is_some()
+        })
+    }
+
+    /// The sensor mode video at 60 frames a second takes on this lens.
+    fn fast_mode(&self, lens: Option<&crate::lens::Lens>) -> Option<crate::backend::SensorMode> {
+        lens.filter(|l| self.mode == Mode::Video && l.video.is_some())
+            .and_then(|l| l.video_60)
     }
 
     /// The frame durations to ask of a stream of `camera`, shortest and
@@ -659,7 +717,10 @@ impl Controller {
         // takes FrameDurationLimits); elsewhere the camera keeps its own.
         let &(max, min) = self.frame_rates.get(camera)?;
         if self.mode == Mode::Video {
-            let fast = purpose == Purpose::Preview && self.opts.video_fps >= 60 && max >= 59.0;
+            let other = self.table.lenses().iter().find(|l| l.id == camera);
+            let fast = purpose == Purpose::Preview
+                && self.opts.video_fps >= 60
+                && (max >= 59.0 || self.fast_mode(other).is_some());
             let d = if fast { 16_667 } else { 33_333 };
             return Some((d, d));
         }
@@ -721,7 +782,7 @@ impl Controller {
         let Some(side) = self.side() else {
             return Some(t);
         };
-        // A lens of another side (or the macro lens beside the ladder)
+        // A lens of another side (or one beside the ladder)
         // shows its whole view.
         if !side.lenses.contains(&i) {
             return Some(t);
@@ -754,6 +815,7 @@ impl Controller {
         target.camera = lens.id.clone();
         if purpose == Purpose::Preview {
             target.video = self.mode == Mode::Video && lens.video.is_some();
+            target.video_60 = self.opts.video_fps >= 60 && self.fast_mode(Some(lens)).is_some();
             // A photo from the running preview, where the camera can run
             // the still mode's stream beside it: no stop and start.
             let larger = match (lens.still, lens.preview) {
@@ -807,7 +869,13 @@ impl Controller {
                         still: lens.still.filter(|_| target.still_beside),
                         still_buffers: self.opts.still_buffers,
                         video: target.video,
-                        buffers: self.opts.preview_buffers,
+                        sensor: lens.video_60.filter(|_| target.video_60),
+                        buffers: self
+                            .table
+                            .beside_buffers()
+                            .filter(|_| target.still_beside)
+                            .unwrap_or(self.opts.preview_buffers),
+                        lend: self.table.lend_buffers() && !target.video,
                         fallbacks: Vec::new(),
                         raw: false,
                     },
@@ -819,7 +887,9 @@ impl Controller {
                             still: None,
                             still_buffers: 0,
                             video: false,
+                            sensor: None,
                             buffers: self.opts.still_buffers,
+                            lend: false,
                             // The preview mode always fits: it just ran.
                             fallbacks: lens
                                 .preview
@@ -859,6 +929,7 @@ impl Controller {
         if self.suspended {
             return;
         }
+        self.stalled = false;
         // Another camera: metering, the EV slider and a lock start over.
         let next = self.side().map(|s| self.table.get(s.lens()).id.clone());
         if let (Some(wanted), Some(next)) = (self.switch.wanted(), next) {
@@ -879,6 +950,7 @@ impl Controller {
         self.forget_tap();
         self.suspended = false;
         self.retry_at = None;
+        self.stall.reset();
         self.request_preview(now, &mut out);
         self.sync_light(&mut out);
         out
@@ -888,7 +960,9 @@ impl Controller {
     pub fn suspend(&mut self, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
         self.suspended = true;
+        self.stalled = false;
         self.recording = false;
+        self.queued = false;
         self.retry_at = None;
         self.capture.abort();
         self.abort_flash();
@@ -912,31 +986,31 @@ impl Controller {
         out
     }
 
-    /// A button of the lens row: its lens at its zoom, leaving the macro
-    /// lens if that is on.
+    /// A button of the lens row: its lens at its zoom, leaving a lens
+    /// beside the ladder if that is on.
     pub fn press_zoom_button(&mut self, zoom: f64, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
         if self.capture.is_busy() {
             return out;
         }
-        let left_macro = self.facing == Facing::Back && self.macro_on && !self.recording;
-        if left_macro {
-            self.macro_on = false;
+        let left = self.facing == Facing::Back && self.apart_on.is_some() && !self.recording;
+        if left {
+            self.apart_on = None;
             self.focus.reset();
             self.last_meta = None;
         }
         let changed = self
             .side_mut()
             .and_then(|s| s.planner.set(zoom, ZoomSource::Preset, now));
-        if changed.is_some() || left_macro {
+        if changed.is_some() || left {
             self.request_preview(now, &mut out);
         }
         out
     }
 
     /// Choose a back lens from the lens menu ([`ViewState::lenses`]): it
-    /// opens at its own view. The macro lens can't be chosen or left while
-    /// recording; nor can any lens while taking a photo. Choosing the lens
+    /// opens at its own view. A lens beside the zoom ladder can't be chosen or
+    /// left while recording; nor can any lens while taking a photo. Choosing the lens
     /// in use does nothing. The lens opens at its own view (or the least
     /// zoom the lens table gives it).
     pub fn choose_lens(&mut self, lens: usize, now: Instant) -> Vec<Output> {
@@ -947,12 +1021,12 @@ impl Controller {
         if choice.active || self.busy() {
             return out;
         }
-        let to_macro = choice.role == Role::Macro;
-        if self.recording && (to_macro || self.macro_on) {
+        let apart = self.apart.iter().position(|s| s.planned() == choice.lens);
+        if self.recording && (apart.is_some() || self.apart_on.is_some()) {
             return out;
         }
-        if to_macro != self.macro_on {
-            self.macro_on = to_macro;
+        if apart != self.apart_on {
+            self.apart_on = apart;
             // Another lens, nothing to carry over from the old one's focus.
             self.focus.reset();
             self.last_meta = None;
@@ -973,9 +1047,11 @@ impl Controller {
         let mut out = Vec::new();
         self.opts.hold_lens = on;
         let mut changed = false;
-        for s in [&mut self.back, &mut self.front, &mut self.macro_side]
-            .into_iter()
-            .flatten()
+        for s in self
+            .back
+            .iter_mut()
+            .chain(&mut self.front)
+            .chain(&mut self.apart)
         {
             changed |= s.planner.set_hold_lens(on).is_some();
         }
@@ -1014,6 +1090,7 @@ impl Controller {
         let mut out = Vec::new();
         if !self.recording && !self.busy() && self.mode != mode {
             self.mode = mode;
+            self.queued = false;
             // The stream restarts without the tapped window.
             self.forget_tap();
             self.request_preview(now, &mut out);
@@ -1023,10 +1100,16 @@ impl Controller {
     }
 
     /// The video frame rate setting (30 or 60). Ignored while recording.
-    pub fn set_video_fps(&mut self, fps: u32) -> Vec<Output> {
+    /// Restarts the camera where the two read the sensor differently.
+    pub fn set_video_fps(&mut self, fps: u32, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
         if !self.recording && self.opts.video_fps != fps {
             self.opts.video_fps = fps;
+            let fast = self.side().map(|s| self.table.get(s.lens()));
+            if self.fast_mode(fast).is_some() && !self.suspended {
+                self.forget_tap();
+                self.request_preview(now, &mut out);
+            }
             self.push_frame_rate(&mut out);
         }
         out
@@ -1080,7 +1163,8 @@ impl Controller {
         let before = back.lens();
         back.fallback = want;
         let after = back.lens();
-        if self.facing == Facing::Back && !self.macro_on && before != after && !self.busy() {
+        if self.facing == Facing::Back && self.apart_on.is_none() && before != after && !self.busy()
+        {
             self.request_preview(now, out);
         }
     }
@@ -1170,9 +1254,11 @@ impl Controller {
         self.exposure.tap(luma, &lens.caps);
         self.tap_point = Some((u, v));
         let settings = self.exposure.effective(&lens.caps);
+        let video_60 = self.switch.streaming().is_some_and(|(_, t)| t.video_60);
+        let area = lens.sensor_area(video_60);
         // Spot metering meters the AfWindows rectangle: send it even when
         // focus is manual.
-        let metering_window = match (settings.spot, lens.crop_maximum) {
+        let metering_window = match (settings.spot, area) {
             (true, Some(area)) => {
                 let (x, y) = focus::picture_to_frame(u, v, &t);
                 Some(focus::window(x, y, area))
@@ -1186,9 +1272,9 @@ impl Controller {
             && settings.lens.is_auto()
             && lens.autofocus
             && lens.af_windows
-            && lens.crop_maximum.is_some();
+            && area.is_some();
         if follow {
-            let area = lens.crop_maximum.expect("checked");
+            let area = area.expect("checked");
             let (x, y) = focus::picture_to_frame(u, v, &t);
             let window = focus::window(x, y, area);
             self.focus.follow(u, v, now);
@@ -1212,7 +1298,7 @@ impl Controller {
                 focus::Capability {
                     autofocus: lens.autofocus,
                     af_windows: lens.af_windows,
-                    area: lens.crop_maximum,
+                    area,
                 },
                 now,
             )
@@ -1397,7 +1483,7 @@ impl Controller {
             Facing::Front => Facing::Back,
         };
         // The back side comes back with its zoom ladder.
-        self.macro_on = false;
+        self.apart_on = None;
         // Exposure doesn't carry between the two sides.
         self.last_meta = None;
         self.request_preview(now, &mut out);
@@ -1410,11 +1496,13 @@ impl Controller {
     /// recording or taking a photo, nor on the front side.
     pub fn toggle_macro(&mut self, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
-        if self.recording || self.busy() || self.facing != Facing::Back || self.macro_side.is_none()
-        {
+        let Some(lens) = self.macro_lens() else {
+            return out;
+        };
+        if self.recording || self.busy() || self.facing != Facing::Back {
             return out;
         }
-        self.macro_on = !self.macro_on;
+        self.apart_on = (!self.macro_on()).then_some(lens);
         // Another lens, nothing to carry over from the old one's focus.
         self.focus.reset();
         self.last_meta = None;
@@ -1423,17 +1511,27 @@ impl Controller {
         out
     }
 
+    /// Take a photo. While one is being taken, or the camera changes its
+    /// mode or the lens, one more is taken as soon as the preview is back.
     pub fn shutter(&mut self, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
-        if self.recording
-            || self.pre_flash.is_some()
-            || self.switch.streaming().is_none()
-            || self.switch.is_switching()
-            || self.side().is_none()
-        {
+        if self.recording || self.side().is_none() || self.suspended {
             return out;
         }
-        if self.light_out_photo {
+        if self.stalled {
+            return self.resume(now);
+        }
+        if self.busy() || self.switch.is_switching() {
+            tracing::info!("shutter: one more photo after this");
+            self.queued = true;
+            return out;
+        }
+        if self.switch.streaming().is_none() {
+            return out;
+        }
+        if !self.capture.is_busy() && self.camera_flash() && self.flash_fires() {
+            self.light_out = None;
+            self.measure_flash(now, &mut out);
             return out;
         }
         if !self.capture.is_busy() && self.flash_fires() {
@@ -1476,6 +1574,83 @@ impl Controller {
         out
     }
 
+    /// The lens in use has a flash of its own.
+    fn camera_flash(&self) -> bool {
+        self.side()
+            .is_some_and(|s| self.table.get(s.lens()).caps.flash)
+    }
+
+    /// Have the camera measure the scene under its flash, and focus in the
+    /// light on a lens that focuses by itself.
+    fn measure_flash(&mut self, now: Instant, out: &mut Vec<Output>) {
+        let Some((generation, lens)) = self.preview_lens() else {
+            return;
+        };
+        let focuses = lens.autofocus && self.exposure.effective(&lens.caps).lens.is_auto();
+        tracing::info!(
+            mode = self.opts.flash_mode.name(),
+            focuses,
+            "flash: the camera measures the scene"
+        );
+        self.flash_measure = Some(FlashMeasure::new(now));
+        self.flash_focus = focuses;
+        out.push(Output::Backend(Command::SetControls {
+            generation,
+            controls: crate::backend::Controls {
+                flash: Some(FlashStep::Measure),
+                focus: focuses.then_some(crate::backend::FocusRequest { window: None }),
+                ..Default::default()
+            },
+        }));
+    }
+
+    /// The measurement goes on, or the photo is taken.
+    fn flash_measured(&mut self, step: FlashMeasureStep, now: Instant, out: &mut Vec<Output>) {
+        let Some(m) = &self.flash_measure else {
+            return;
+        };
+        if step == FlashMeasureStep::Wait {
+            return;
+        }
+        tracing::info!(
+            ms = m.elapsed(now).as_millis() as u64,
+            ready = step == FlashMeasureStep::Ready,
+            "flash: measured"
+        );
+        self.flash_measure = None;
+        if step == FlashMeasureStep::GaveUp {
+            self.cancel_measure(out);
+            self.begin_capture(now, out);
+            return;
+        }
+        let quick = self.side().is_some_and(|s| {
+            let l = self.table.get(s.lens());
+            l.still.is_none() || l.still == l.preview
+        });
+        let mode = if quick {
+            capture::Mode::Quick
+        } else if self.runs_beside() {
+            capture::Mode::Beside
+        } else {
+            capture::Mode::Full
+        };
+        let meta = self.last_meta.as_ref().map(|(_, m)| m);
+        let step = self.capture.begin_flash(mode, meta, now);
+        self.capture_step(step, now, out);
+    }
+
+    fn cancel_measure(&mut self, out: &mut Vec<Output>) {
+        if let Some((generation, _)) = self.switch.streaming() {
+            out.push(Output::Backend(Command::SetControls {
+                generation,
+                controls: crate::backend::Controls {
+                    flash: Some(FlashStep::Cancel),
+                    ..Default::default()
+                },
+            }));
+        }
+    }
+
     /// Start taking the photo: the capture mode the lens and its stream
     /// allow.
     fn begin_capture(&mut self, now: Instant, out: &mut Vec<Output>) {
@@ -1487,10 +1662,7 @@ impl Controller {
         // A still mode no bigger than the preview's gains nothing from a
         // stop and a start: take the next preview frame.
         let same_mode = l.still.is_none() || l.still == l.preview;
-        let beside = self
-            .switch
-            .streaming()
-            .is_some_and(|(g, _)| self.beside.is_some_and(|(b, _)| b == g));
+        let beside = self.runs_beside();
         let wanted = match self.opts.capture_mode {
             capture::Mode::Burst(_) if !self.table.bursts() => {
                 tracing::info!(
@@ -1512,9 +1684,19 @@ impl Controller {
         self.capture_step(step, now, out);
     }
 
+    /// The running stream has a still stream beside it, and it works.
+    fn runs_beside(&self) -> bool {
+        self.switch.streaming().is_some_and(|(g, t)| {
+            self.beside.is_some_and(|(b, _)| b == g) && !self.no_beside.contains(&t.camera)
+        })
+    }
+
     /// Busy with a photo: taking it, or waiting under the flash's light.
     fn busy(&self) -> bool {
-        self.capture.is_busy() || self.pre_flash.is_some() || self.light_out_photo
+        self.capture.is_busy()
+            || self.pre_flash.is_some()
+            || self.flash_measure.is_some()
+            || self.light_out_photo
     }
 
     /// Whether the next photo lights the flash first: on, or auto in a
@@ -1526,6 +1708,11 @@ impl Controller {
         }
         match self.opts.flash_mode {
             FlashMode::On => true,
+            FlashMode::Auto if self.camera_flash() => self
+                .last_meta
+                .as_ref()
+                .and_then(|(_, m)| m.flash)
+                .is_some_and(|f| f.required),
             FlashMode::Auto => self
                 .table
                 .flash()
@@ -1558,6 +1745,7 @@ impl Controller {
     /// Forget a flash photo (the stream stopped or broke).
     fn abort_flash(&mut self) {
         self.pre_flash = None;
+        self.flash_measure = None;
         self.flash_focus = false;
         self.flash_photo = false;
         self.light_out = None;
@@ -1588,6 +1776,9 @@ impl Controller {
     fn sync_light(&mut self, out: &mut Vec<Output>) {
         if self.flash_photo && self.pre_flash.is_none() && !self.capture.is_busy() {
             self.flash_photo = false;
+            self.resume_after_flash_focus(out);
+        }
+        if self.flash_focus && !self.flash_photo && !self.busy() {
             self.resume_after_flash_focus(out);
         }
         let want = self.wanted_light();
@@ -1624,8 +1815,13 @@ impl Controller {
         }
         self.background = !front;
         if self.background {
+            self.queued = false;
             if self.pre_flash.take().is_some() {
                 tracing::info!("flash: the app left the front; no flash photo");
+            }
+            if self.flash_measure.take().is_some() {
+                tracing::info!("flash: the app left the front; no flash photo");
+                self.cancel_measure(&mut out);
             }
             self.flash_photo = false;
             self.light_out = None;
@@ -1692,12 +1888,25 @@ impl Controller {
                     target.controls.analog_gain = controls.analog_gain;
                     target.controls.color_gains = controls.color_gains;
                     target.controls.lens_position = controls.lens_position;
+                    target.controls.flash = controls.flash;
                     target.controls.af_continuous = false;
                     self.request(Some(target), now, out);
                 }
             }
-            Step::Capture => {
-                if let Some((generation, _)) = self.switch.streaming() {
+            Step::Capture | Step::Fire | Step::FireAndCapture => {
+                let Some((generation, _)) = self.switch.streaming() else {
+                    return;
+                };
+                if step != Step::Capture {
+                    out.push(Output::Backend(Command::SetControls {
+                        generation,
+                        controls: crate::backend::Controls {
+                            flash: Some(FlashStep::Fire),
+                            ..Default::default()
+                        },
+                    }));
+                }
+                if step != Step::Fire {
                     out.push(Output::Backend(Command::Capture { generation }));
                 }
             }
@@ -1768,6 +1977,9 @@ impl Controller {
             let meta = self.last_meta.as_ref().map(|(_, m)| m.clone());
             let step = self.capture.tick(meta.as_ref(), now);
             self.capture_step(step, now, &mut out);
+        } else if let Some(m) = &self.flash_measure {
+            let step = m.tick(now);
+            self.flash_measured(step, now, &mut out);
         } else if let Some(p) = &self.pre_flash {
             if p.tick(now) != PreFlashStep::Wait {
                 tracing::info!(
@@ -1815,12 +2027,62 @@ impl Controller {
                 }
             }
         }
+        self.check_stall(now, &mut out);
         if self.retry_at.is_some_and(|t| now >= t) {
             self.retry_at = None;
             self.request_preview(now, &mut out);
         }
         self.sync_light(&mut out);
         out
+    }
+
+    /// A preview that gives no pictures starts again, once; then it ends,
+    /// rather than leave its last picture on screen. (A still that doesn't
+    /// come has a limit of its own and ends in a new preview.)
+    fn check_stall(&mut self, now: Instant, out: &mut Vec<Output>) {
+        let Some((generation, target)) = self.switch.streaming() else {
+            return;
+        };
+        if target.purpose != Purpose::Preview {
+            return;
+        }
+        let manual = self
+            .table
+            .lenses()
+            .get(target.lens)
+            .and_then(|l| self.exposure.effective(&l.caps).shutter.manual());
+        let auto = self.last_meta.as_ref().and_then(|(_, m)| m.exposure_us);
+        let longest = manual.max(auto).unwrap_or(0).max(0) as u64;
+        let verdict = self
+            .stall
+            .check(generation, Duration::from_micros(longest), now);
+        if verdict == Verdict::Fine {
+            return;
+        }
+        if self.busy() {
+            out.push(Output::Error(
+                "Photo failed: the camera sends no pictures".into(),
+            ));
+        }
+        self.capture.abort();
+        self.abort_flash();
+        self.queued = false;
+        self.forget_tap();
+        match self.target(Purpose::Preview) {
+            Some(target) if verdict == Verdict::Restart => {
+                tracing::warn!(generation, "no pictures from the camera: starting it again");
+                out.push(Output::Error(
+                    "The camera sends no pictures: starting it again".into(),
+                ));
+                let actions = self.switch.restart(target, now);
+                self.run(actions, out);
+            }
+            _ => {
+                tracing::error!(generation, "still no pictures from the camera: stopping it");
+                self.stalled = true;
+                self.request(None, now, out);
+            }
+        }
     }
 
     fn picture(&self, frame: Frame, lens_idx: usize, purpose: Purpose) -> Output {
@@ -1836,7 +2098,9 @@ impl Controller {
             flash: crate::flash::exif_flash(
                 self.opts.flash && lens.role != Role::Front,
                 self.opts.flash_mode,
-                self.flash_photo || self.light != Light::Off,
+                self.flash_photo
+                    || self.light != Light::Off
+                    || frame.meta.flash.is_some_and(|f| f.lit),
             ),
             lens,
             frame,
@@ -1854,7 +2118,7 @@ impl Controller {
         out: &mut Vec<Output>,
     ) {
         if self.facing != Facing::Back
-            || self.macro_on
+            || self.apart_on.is_some()
             || self.recording
             || self.busy()
             || self.switch.is_switching()
@@ -1899,6 +2163,7 @@ impl Controller {
                 }
                 self.focus.reset();
                 let actions = self.switch.on_started(generation);
+                self.stall.on_started(generation, now);
                 self.beside = still.map(|s| (generation, s));
                 let refused = still.is_none()
                     && self
@@ -1913,6 +2178,25 @@ impl Controller {
                     self.switch.amend(generation, |t| t.still_beside = false);
                 }
                 self.run(actions, &mut out);
+                // The first start of a camera is asked for before its frame
+                // durations are known, and the mode may have changed since.
+                if let Some((g, t)) = self.switch.streaming() {
+                    let asked = t.controls.frame_duration_us;
+                    let wanted = self.frame_duration_for(camera, t.purpose);
+                    if g == generation
+                        && t.purpose == Purpose::Preview
+                        && wanted.is_some()
+                        && wanted != asked
+                    {
+                        out.push(Output::Backend(Command::SetControls {
+                            generation,
+                            controls: crate::backend::Controls {
+                                frame_duration_us: wanted,
+                                ..Default::default()
+                            },
+                        }));
+                    }
+                }
             }
             Event::Stopped { generation } => {
                 let actions = self.switch.on_stopped(generation);
@@ -1926,12 +2210,28 @@ impl Controller {
                 self.run(actions, &mut out);
                 self.capture.abort();
                 self.abort_flash();
+                self.queued = false;
                 out.push(Output::Error(message));
                 if !self.suspended && self.switch.wanted().is_none() {
-                    self.retry_at = Some(now + RETRY_AFTER);
+                    if self.stall.restarted() {
+                        self.stalled = true;
+                    } else {
+                        self.retry_at = Some(now + RETRY_AFTER);
+                    }
                 }
             }
             Event::Frame(frame) => self.on_frame(frame, now, &mut out),
+            Event::StillFailed { generation } => {
+                let camera = match self.switch.streaming() {
+                    Some((g, t)) if g == generation => t.camera.clone(),
+                    _ => return out,
+                };
+                tracing::warn!(camera, "the still stream beside the preview doesn't work");
+                self.no_beside.insert(camera);
+                let meta = self.last_meta.as_ref().map(|(_, m)| m);
+                let step = self.capture.on_beside_failed(meta, now);
+                self.capture_step(step, now, &mut out);
+            }
         }
         self.sync_light(&mut out);
         out
@@ -1941,6 +2241,7 @@ impl Controller {
         if self.switch.on_frame(frame.generation, now) == FrameKind::Stale {
             return;
         }
+        self.stall.on_frame(frame.generation, now);
         let Some((_, target)) = self.switch.streaming() else {
             return;
         };
@@ -1950,7 +2251,8 @@ impl Controller {
         }
         if frame.still {
             // From the still stream beside the preview.
-            if self.capture.on_beside_frame(&frame.meta, now) == Step::Keep {
+            let step = self.capture.on_beside_frame(&frame.meta, now);
+            if step == Step::Keep {
                 if let Some(r) = self.capture.last_still() {
                     let m = &r.meta;
                     tracing::info!(
@@ -1965,6 +2267,8 @@ impl Controller {
                     );
                 }
                 out.push(self.picture(frame, lens_idx, Purpose::Still));
+            } else {
+                self.capture_step(step, now, out);
             }
             return;
         }
@@ -2025,6 +2329,10 @@ impl Controller {
                         self.begin_capture(now, out);
                     }
                 }
+                if let Some(m) = &mut self.flash_measure {
+                    let step = m.on_frame(&frame.meta, now);
+                    self.flash_measured(step, now, out);
+                }
                 self.light_out_frame(&frame.meta, now, out);
                 match self.capture.on_preview_frame(&frame.meta, now) {
                     Step::Keep => out.push(self.picture(frame, lens_idx, purpose)),
@@ -2032,6 +2340,10 @@ impl Controller {
                         self.capture_step(step, now, out);
                         out.push(Output::Show(frame));
                     }
+                }
+                if self.queued && !self.busy() && !self.switch.is_switching() {
+                    self.queued = false;
+                    out.extend(self.shutter(now));
                 }
             }
             Purpose::Still => match self.capture.on_still_frame(&frame.meta, now) {
@@ -2172,6 +2484,7 @@ mirror = true
             },
             raw: None,
             still: false,
+            lent: None,
         })
     }
 
@@ -2478,6 +2791,84 @@ mirror = true
             .is_empty());
     }
 
+    /// Tick every 100 ms until the controller has something to say.
+    fn silence(c: &mut Controller, from: Instant) -> (Vec<Output>, Instant) {
+        for i in 1..300 {
+            let now = from + Duration::from_millis(100 * i);
+            let out = c.tick(now);
+            if !out.is_empty() {
+                return (out, now);
+            }
+        }
+        panic!("nothing happened in 30 s");
+    }
+
+    #[test]
+    fn a_silent_camera_starts_again_once_and_then_stops_for_good() {
+        let mut c = Controller::new(&spec(), &cameras(), Options::default());
+        let t0 = Instant::now();
+        open(&mut c, t0);
+        let (out, now) = silence(&mut c, t0);
+        assert!(now - t0 >= crate::stall::PAUSE);
+        let (g, cam, purpose) = start_of(&out);
+        assert_eq!((cam.as_str(), purpose), ("main", Purpose::Preview));
+        assert!(out.iter().any(|o| matches!(o, Output::Error(_))));
+
+        // Still nothing: it stops and stays stopped.
+        c.on_event(started(g, "main"), now);
+        let (out, now) = silence(&mut c, now);
+        assert!(matches!(
+            commands(&out).as_slice(),
+            [Command::Stop { generation }] if *generation == g
+        ));
+        assert!(c.view().stalled);
+        c.on_event(Event::Stopped { generation: g }, now);
+        for i in 1..600 {
+            assert!(c.tick(now + Duration::from_millis(100 * i)).is_empty());
+        }
+
+        // The shutter tries again, with a restart to spare.
+        let now = now + Duration::from_secs(61);
+        let (g, _, purpose) = start_of(&c.shutter(now));
+        assert_eq!(purpose, Purpose::Preview);
+        assert!(!c.view().stalled);
+        c.on_event(started(g, "main"), now);
+        let (out, _) = silence(&mut c, now);
+        start_of(&out);
+    }
+
+    #[test]
+    fn a_photo_ends_when_the_camera_goes_silent() {
+        let mut c = Controller::new(&spec(), &cameras(), Options::default());
+        let t0 = Instant::now();
+        let g = open(&mut c, t0);
+        let (still, _, purpose) = start_of(&c.shutter(t0));
+        assert_eq!(purpose, Purpose::Still);
+        assert!(still > g);
+        c.on_event(started(still, "main"), t0);
+        let (out, _) = silence(&mut c, t0);
+        assert_eq!(start_of(&out).2, Purpose::Preview);
+        assert!(!c.view().stalled);
+    }
+
+    #[test]
+    fn a_camera_that_fails_to_start_after_a_stall_is_not_tried_forever() {
+        let mut c = Controller::new(&spec(), &cameras(), Options::default());
+        let t0 = Instant::now();
+        open(&mut c, t0);
+        let (out, now) = silence(&mut c, t0);
+        let (g, _, _) = start_of(&out);
+        c.on_event(
+            Event::Error {
+                generation: Some(g),
+                message: "broken".into(),
+            },
+            now,
+        );
+        assert!(c.view().stalled);
+        assert!(c.tick(now + RETRY_AFTER * 2).is_empty());
+    }
+
     #[test]
     fn a_new_camera_leaves_the_streaming_one_alone() {
         let now = Instant::now();
@@ -2675,14 +3066,130 @@ mirror = true
             duration(&c.set_mode(Mode::Video, now)),
             Some((16_667, 16_667))
         );
-        assert_eq!(duration(&c.set_video_fps(30)), Some((33_333, 33_333)));
-        assert_eq!(duration(&c.set_video_fps(60)), Some((16_667, 16_667)));
+        assert_eq!(duration(&c.set_video_fps(30, now)), Some((33_333, 33_333)));
+        assert_eq!(duration(&c.set_video_fps(60, now)), Some((16_667, 16_667)));
         // Back to photos: the 60 fps limit lifts, and dim scenes may
         // lengthen frames to the mode's longest (5 fps here).
         assert_eq!(
             duration(&c.set_mode(Mode::Photo, now)),
             Some((33_333, 200_000))
         );
+    }
+
+    #[test]
+    fn a_mode_change_before_the_first_start_still_sets_the_frame_rate() {
+        let now = Instant::now();
+        let mut c = Controller::new(
+            &spec(),
+            &cameras(),
+            Options {
+                video_fps: 60,
+                ..Options::default()
+            },
+        );
+        let sixty = |g| {
+            let mut e = started(g, "main");
+            if let Event::Started {
+                max_fps, min_fps, ..
+            } = &mut e
+            {
+                *max_fps = Some(60.0);
+                *min_fps = Some(5.0);
+            }
+            e
+        };
+        let (g, _, _) = start_of(&c.resume(now));
+        c.set_mode(Mode::Video, now);
+        // The video stream was asked for before the first start said what
+        // the camera can do.
+        let (g, _, _) = start_of(&c.on_event(sixty(g), now));
+        let out = c.on_event(sixty(g), now);
+        match commands(&out).as_slice() {
+            [Command::SetControls {
+                generation,
+                controls,
+            }] => {
+                assert_eq!(*generation, g);
+                assert_eq!(controls.frame_duration_us, Some((16_667, 16_667)));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_lens_with_a_sensor_mode_for_sixty_fps_restarts_in_it() {
+        let now = Instant::now();
+        let spec = TableSpec::parse(&SPEC.replacen(
+            "still = [4080, 3072]\n",
+            "still = [4080, 3072]\nvideo = [1920, 1080]\n\
+             video_60 = { size = [1530, 768], binning = 2 }\n",
+            1,
+        ))
+        .unwrap();
+        let mut cameras = cameras();
+        for cam in &mut cameras {
+            cam.crop_maximum = Some(crate::backend::Rect {
+                x: 0,
+                y: 0,
+                width: 4080,
+                height: 3072,
+            });
+        }
+        let mut c = Controller::new(&spec, &cameras, Options::default());
+        let g = open(&mut c, now);
+        assert!(!c.view().can_60fps, "photos don't");
+        let run = |c: &mut Controller, g: u64, fps: f64| {
+            let mut e = started(g, "main");
+            if let Event::Started { max_fps, .. } = &mut e {
+                *max_fps = Some(fps);
+            }
+            c.on_event(e, now);
+            c.on_event(frame(g, "main", 10_000), now);
+        };
+        let request = |out: &[Output]| {
+            commands(out)
+                .iter()
+                .find_map(|c| match c {
+                    Command::Start {
+                        generation,
+                        stream,
+                        controls,
+                        ..
+                    } => Some((*generation, stream.sensor, controls.frame_duration_us)),
+                    _ => None,
+                })
+                .expect("a start")
+        };
+        run(&mut c, g, 30.0);
+        let (g, sensor, _) = request(&c.set_mode(Mode::Video, now));
+        assert_eq!(sensor, None);
+        run(&mut c, g, 30.0);
+        assert!(c.view().can_60fps);
+        let (g, sensor, duration) = request(&c.set_video_fps(60, now));
+        let mode = crate::backend::SensorMode {
+            size: Size::new(1530, 768),
+            binning: 2,
+        };
+        assert_eq!((sensor, duration), (Some(mode), Some((16_667, 16_667))));
+        run(&mut c, g, 60.0);
+        assert!(c.view().can_60fps);
+        // Its picture is the middle of the sensor.
+        let lens = c.table().get(c.table().index_of("main").unwrap());
+        assert_eq!(
+            lens.sensor_area(true),
+            Some(crate::backend::Rect {
+                x: 510,
+                y: 768,
+                width: 3060,
+                height: 1536,
+            })
+        );
+        let (g, sensor, duration) = request(&c.set_video_fps(30, now));
+        assert_eq!((sensor, duration), (None, Some((33_333, 33_333))));
+        run(&mut c, g, 30.0);
+        let (g, _, _) = request(&c.set_video_fps(60, now));
+        run(&mut c, g, 60.0);
+        assert_eq!(request(&c.set_mode(Mode::Photo, now)).1, None);
     }
 
     #[test]
@@ -3132,6 +3639,40 @@ still = [2592, 1940]
     }
 
     #[test]
+    fn a_lens_beside_the_ladder_streams_only_when_chosen() {
+        let now = Instant::now();
+        let table = TableSpec::parse(
+            &SPEC.replace("role = \"tele\"", "role = \"tele\"\non_ladder = false"),
+        );
+        let mut c = Controller::new(&table.unwrap(), &cameras(), Options::default());
+        open(&mut c, now);
+        // The zoom stays on the main camera.
+        assert!(commands(&c.set_zoom(8.0, ZoomSource::Preset, now)).is_empty());
+        assert_eq!(c.view().lens_role, Some(Role::Main));
+        let tele = c
+            .view()
+            .lenses
+            .iter()
+            .find(|l| l.role == Role::Tele)
+            .copied();
+        let (g, cam, _) = start_of(&c.choose_lens(tele.expect("in the menu").lens, now));
+        assert_eq!(cam, "tele");
+        c.on_event(started(g, "tele"), now);
+        c.on_event(frame(g, "tele", 10_000), now);
+        let v = c.view();
+        assert!(!v.macro_on && !v.can_macro);
+        // Shown relative to the main camera, no button of the row is its own.
+        assert_eq!(v.zoom_unit, 1.0);
+        assert!(v.buttons.iter().all(|b| !b.active && b.role != Role::Tele));
+        assert!(v.lenses.iter().all(|l| l.active == (l.role == Role::Tele)));
+        // Zooming out ends at its own view, a button leaves it.
+        assert!(commands(&c.set_zoom(1.0, ZoomSource::Gesture, now)).is_empty());
+        assert_eq!(c.view().zoom, v.min_zoom);
+        let (_, cam, _) = start_of(&c.press_zoom_button(1.0, now));
+        assert_eq!(cam, "main");
+    }
+
+    #[test]
     fn a_flip_leaves_the_macro_lens_and_the_front_has_none() {
         let now = Instant::now();
         let mut c = macro_controller();
@@ -3206,6 +3747,139 @@ still = [2592, 1940]
         let out = c.on_event(frame(gp, "main", 10_000), now);
         assert!(matches!(out[0], Output::Show(_)));
         assert!(!c.view().capturing);
+    }
+
+    #[test]
+    fn a_press_during_a_photo_takes_one_more_after_it() {
+        let now = Instant::now();
+        let at = |i: u32| now + Duration::from_millis(200 * i as u64);
+        // Up to the first preview frame after the photo.
+        let photo = |c: &mut Controller, out: Vec<Output>, last: &dyn Fn(&mut Controller)| {
+            let (gs, _, purpose) = start_of(&out);
+            assert_eq!(purpose, Purpose::Still);
+            c.on_event(started(gs, "main"), now);
+            for i in 0..capture::FIXED_DISCARD {
+                c.on_event(frame(gs, "main", 10_000), at(i));
+            }
+            let out = c.on_event(frame(gs, "main", 10_000), at(capture::FIXED_DISCARD));
+            let (gp, _, _) = start_of(&out[1..]);
+            last(c);
+            c.on_event(started(gp, "main"), now);
+            c.on_event(frame(gp, "main", 10_000), now)
+        };
+
+        let mut c = Controller::new(&spec(), &cameras(), Options::default());
+        open(&mut c, now);
+        let out = c.shutter(now);
+        // However often: one more, here already on the way back.
+        let out = photo(&mut c, out, &|c| {
+            assert!(c.shutter(now).is_empty());
+            assert!(c.shutter(now).is_empty());
+        });
+        assert!(matches!(out[0], Output::Show(_)));
+        let out = photo(&mut c, out.into_iter().skip(1).collect(), &|_| ());
+        assert!(commands(&out).is_empty(), "and no third one");
+
+        // Out of the front it is forgotten.
+        let out = c.shutter(now);
+        c.shutter(now);
+        c.set_foreground(false);
+        let out = photo(&mut c, out, &|_| ());
+        assert!(commands(&out).is_empty());
+    }
+
+    #[test]
+    fn a_camera_with_its_own_flash_measures_and_fires_it() {
+        let now = Instant::now();
+        let at = |ms: u64| now + Duration::from_millis(ms);
+        let mut cameras = cameras();
+        for cam in &mut cameras {
+            cam.caps.flash = true;
+        }
+        let with = |generation, measuring, required, lit| {
+            let mut e = frame(generation, "main", 10_000);
+            if let Event::Frame(f) = &mut e {
+                f.meta.flash = Some(crate::backend::FlashMeta {
+                    measuring,
+                    required,
+                    lit,
+                });
+            }
+            e
+        };
+        let flash_step = |out: &[Output]| {
+            commands(out).iter().find_map(|c| match c {
+                Command::SetControls { controls, .. } => controls.flash,
+                Command::Start { controls, .. } => controls.flash,
+                _ => None,
+            })
+        };
+        let opts = |flash_mode| Options {
+            flash: true,
+            flash_mode,
+            ..Options::default()
+        };
+
+        // Automatic: the camera says whether the scene needs it.
+        let mut c = Controller::new(&spec(), &cameras, opts(FlashMode::Auto));
+        let g = open(&mut c, now);
+        c.on_event(with(g, false, false, false), now);
+        assert_eq!(flash_step(&c.shutter(now)), None);
+
+        let mut c = Controller::new(&spec(), &cameras, opts(FlashMode::Auto));
+        let g = open(&mut c, now);
+        c.on_event(with(g, false, true, false), now);
+        let out = c.shutter(now);
+        assert_eq!(flash_step(&out), Some(FlashStep::Measure));
+        assert!(c.view().capturing);
+        assert!(c.shutter(now).is_empty(), "one photo at a time");
+        // The app leaves the LED to the camera.
+        assert_eq!(c.view().light, Light::Off);
+
+        c.on_event(with(g, false, true, false), at(30));
+        c.on_event(with(g, true, true, false), at(60));
+        let out = c.on_event(with(g, false, true, false), at(500));
+        let (gs, _, purpose) = start_of(&out);
+        assert_eq!(purpose, Purpose::Still);
+        assert_eq!(flash_step(&out), Some(FlashStep::Fire));
+        c.on_event(started(gs, "main"), at(600));
+        assert!(c.on_event(with(gs, false, true, false), at(700)).is_empty());
+        let out = c.on_event(with(gs, false, true, true), at(800));
+        match &out[0] {
+            Output::Picture(p) => assert_eq!(p.flash, 0x19),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(flash_step(&out), None, "the preview is without it");
+
+        // Out of the front the light goes out.
+        let mut c = Controller::new(&spec(), &cameras, opts(FlashMode::On));
+        let g = open(&mut c, now);
+        c.on_event(with(g, false, false, false), now);
+        c.shutter(now);
+        c.on_event(with(g, true, false, false), at(60));
+        let out = c.set_foreground(false);
+        assert_eq!(flash_step(&out), Some(FlashStep::Cancel));
+        assert!(!c.view().capturing);
+
+        // A measurement without an end: the flash fires all the same.
+        let mut c = Controller::new(&spec(), &cameras, opts(FlashMode::On));
+        let g = open(&mut c, now);
+        c.on_event(with(g, false, false, false), now);
+        c.shutter(now);
+        c.on_event(with(g, true, false, false), at(60));
+        assert!(c.tick(at(6000)).is_empty());
+        let out = c.tick(at(8000));
+        assert_eq!(flash_step(&out), Some(FlashStep::Fire));
+        assert_eq!(start_of(&out).2, Purpose::Still);
+
+        // One that never began: the photo without it.
+        let mut c = Controller::new(&spec(), &cameras, opts(FlashMode::On));
+        let g = open(&mut c, now);
+        c.on_event(with(g, false, false, false), now);
+        c.shutter(now);
+        let out = c.tick(at(1600));
+        assert_eq!(flash_step(&out), Some(FlashStep::Cancel));
+        assert_eq!(start_of(&out[1..]).2, Purpose::Still);
     }
 
     #[test]
@@ -3290,6 +3964,51 @@ still = [2592, 1940]
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_still_stream_without_pictures_gives_way_to_the_still_mode() {
+        fn stream_of(out: &[Output]) -> (u64, StreamRequest) {
+            match commands(out).as_slice() {
+                [Command::Start {
+                    generation, stream, ..
+                }] => (*generation, stream.clone()),
+                other => panic!("{other:?}"),
+            }
+        }
+        let now = Instant::now();
+        let table = format!("beside_buffers = 12\n{SPEC}");
+        let spec = TableSpec::parse(&table).unwrap();
+        let mut c = Controller::new(&spec, &cameras(), Options::default());
+        let (g, stream) = stream_of(&c.resume(now));
+        assert!(stream.still.is_some());
+        assert_eq!(stream.buffers, 12);
+        let mut e = started(g, "main");
+        if let Event::Started { still, .. } = &mut e {
+            *still = Some(Size::new(4080, 3072));
+        }
+        c.on_event(e, now);
+        c.on_event(frame(g, "main", 10_000), now);
+        assert_eq!(
+            commands(&c.shutter(now)),
+            vec![&Command::Capture { generation: g }]
+        );
+        let out = c.on_event(Event::StillFailed { generation: g }, now);
+        let (still, stream) = stream_of(&out);
+        assert_eq!(stream.purpose, Purpose::Still);
+        // The preview comes back without the stream that doesn't work.
+        c.on_event(started(still, "main"), now);
+        let mut out = Vec::new();
+        for ms in (0..3000).step_by(100) {
+            let at = now + Duration::from_millis(ms);
+            out = c.on_event(frame(still, "main", 10_000), at);
+            if !commands(&out).is_empty() {
+                break;
+            }
+        }
+        let (_, stream) = stream_of(&out);
+        assert_eq!((stream.purpose, stream.still), (Purpose::Preview, None));
+        assert_eq!(stream.buffers, Options::default().preview_buffers);
     }
 
     #[test]

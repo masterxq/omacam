@@ -107,11 +107,17 @@ pub struct Caps {
     pub ae_enable: bool,
     /// AeMeteringMode, so a tap can meter its window (Spot).
     pub ae_metering: bool,
+    /// Weight the center when the whole frame is metered (from the lens
+    /// table, [`crate::lens::TableSpec::metering`]).
+    pub center_weighted: bool,
     /// AfPause, to hold continuous focus (AF lock).
     pub af_pause: bool,
     /// ColourGains [red, blue] range (with AwbEnable off): white balance by
     /// gains where there's no ColourTemperature.
     pub color_gains: Option<(f32, f32)>,
+    /// FlashMode and AePrecaptureTrigger: the camera measures the scene
+    /// under its flash and fires it for one frame ([`FlashStep`]).
+    pub flash: bool,
 }
 
 impl Caps {
@@ -319,9 +325,14 @@ pub struct StreamRequest {
     /// The preview feeds a video: ask for the camera's video stream (at
     /// `size`) rather than its viewfinder one.
     pub video: bool,
+    /// The sensor mode to read, about the sensor's center. None, or one the
+    /// camera refuses: the camera picks one for the size.
+    pub sensor: Option<SensorMode>,
     /// Set explicitly: libcamera's default of four full-size buffers once
     /// failed to allocate from CMA.
     pub buffers: u32,
+    /// Lend the camera's own buffers with the copies ([`Frame::lent`]).
+    pub lend: bool,
     /// Smaller sizes to settle for, in order, when `size` can't start (for
     /// a still, usually lack of camera memory). The backend says so with an
     /// [`Event::Notice`].
@@ -330,6 +341,14 @@ pub struct StreamRequest {
     /// it at the processed frame's size ([`Frame::raw`]): a Night or HDR
     /// burst merges the raw frames.
     pub raw: bool,
+}
+
+/// A readout mode of the sensor: the size it sends, and how many pixels
+/// it bins into one along each side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SensorMode {
+    pub size: Size,
+    pub binning: u32,
 }
 
 /// Autofocus states, as libcamera reports them.
@@ -370,6 +389,21 @@ pub struct Controls {
     /// Focus and metering over the whole picture again (AfMetering Auto):
     /// a tapped point is given up.
     pub whole_frame_af: bool,
+    /// What the camera's own flash does next ([`Caps::flash`]).
+    pub flash: Option<FlashStep>,
+}
+
+/// The steps of a photo with the camera's own flash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashStep {
+    /// Measure exposure and white balance under a little light, and focus
+    /// in it when the same controls ask for a focus scan.
+    Measure,
+    /// Give up measuring; the light goes out.
+    Cancel,
+    /// Fire for one frame, of this stream or the next one. The frame says
+    /// so ([`FlashMeta::lit`]).
+    Fire,
 }
 
 impl Controls {
@@ -402,6 +436,7 @@ impl Controls {
                     && newer.metering_window.is_none()
                     && newer.af_window.is_none()
                     && newer.focus.is_none()),
+            flash: newer.flash.or(self.flash),
         }
     }
 }
@@ -424,6 +459,9 @@ pub struct ExposureSettings {
     pub af_hold: bool,
     /// Meter the focus window (AeMeteringMode Spot) instead of the frame.
     pub spot: bool,
+    /// Meter the frame with more weight on its center (AeMeteringMode
+    /// CentreWeighted), not evenly (Matrix).
+    pub center_weighted: bool,
 }
 
 /// A one-shot focus scan.
@@ -444,6 +482,19 @@ pub struct FrameMeta {
     pub af_state: Option<AfState>,
     pub lens_position: Option<f32>,
     pub ae_state: Option<AeState>,
+    /// From a camera with a flash of its own ([`Caps::flash`]).
+    pub flash: Option<FlashMeta>,
+}
+
+/// What a camera says about its own flash with each frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlashMeta {
+    /// The scene is being measured under the light.
+    pub measuring: bool,
+    /// The scene is dark enough for an automatic flash.
+    pub required: bool,
+    /// The flash lit this frame.
+    pub lit: bool,
 }
 
 /// Auto-exposure states, as libcamera reports them.
@@ -504,6 +555,17 @@ pub enum FrameData {
     },
 }
 
+/// The camera's own buffer of a frame that is in memory too: the screen
+/// shows it without uploading the copy. The fd is valid for as long as the
+/// token lives and must not be closed.
+#[derive(Debug)]
+pub struct LentBuffer {
+    pub fd: RawFd,
+    /// Where each plane of the frame's layout starts.
+    pub offsets: Vec<u32>,
+    pub release: ReleaseToken,
+}
+
 /// One processed frame.
 #[derive(Debug)]
 pub struct Frame {
@@ -513,6 +575,9 @@ pub struct Frame {
     pub stride: u32,
     pub layout: PixelLayout,
     pub data: FrameData,
+    /// The buffer `data` was copied from, where the stream was asked for it
+    /// ([`StreamRequest::lend`]).
+    pub lent: Option<LentBuffer>,
     pub meta: FrameMeta,
     /// The raw picture the frame was processed from, when the stream asked
     /// for it ([`StreamRequest::raw`]).
@@ -597,6 +662,11 @@ pub enum Event {
         still: Option<Size>,
     },
     Frame(Frame),
+    /// The still stream beside the preview gave no picture, twice in a row.
+    /// The preview runs on.
+    StillFailed {
+        generation: u64,
+    },
     /// Something the user should know that isn't a failure (a still taken
     /// at a smaller size than asked).
     Notice {
