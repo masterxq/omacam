@@ -209,6 +209,12 @@ pub const FLASH_MEASURE_MAX: Duration = Duration::from_millis(7000);
 /// A measurement that hasn't begun by then won't.
 pub const FLASH_MEASURE_SEEN: Duration = Duration::from_millis(1500);
 
+/// A photo right after the start of the camera waits this long at most for the
+/// exposure to get to the light of the scene, before an automatic flash is
+/// decided on: from its start value it takes up to 18 frames, in the dark at
+/// half the frame rate.
+pub const FLASH_DECIDE_MAX: Duration = Duration::from_millis(1500);
+
 /// The measurement of a camera with a flash of its own before the photo.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlashMeasure {
