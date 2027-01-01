@@ -1,3 +1,10 @@
+omacam (0.3.9) UNRELEASED; urgency=medium
+
+  * A photo in the dark right after the start of the camera gets the automatic
+    flash, it was black.
+
+ -- masterxq <masterxq@users.noreply.github.com>  Fri, 01 Jan 2027 21:00:00 +0100
+
 omacam (0.3.8) UNRELEASED; urgency=medium
 
   * Stamp the frames of a video with the time the camera took them, it no
